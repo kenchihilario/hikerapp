@@ -1,7 +1,16 @@
 package ph.trailwatch.hikerphone;
 
 import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import android.location.Location;
+import android.location.LocationManager;
+import android.util.Log;
 import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Context;
@@ -42,10 +51,15 @@ import java.io.OutputStream;
 import java.time.Instant;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity implements TransportManager.Listener {
     private static final int LOCATION_PERMISSION_REQUEST = 10;
     private static final int EXPORT_REQUEST = 11;
+    private static final int BLUETOOTH_PERMISSION_REQUEST = 12;
+    private static final int BLUETOOTH_ENABLE_REQUEST = 13;
+    private static final int DEFAULT_USB_BAUD_RATE = 115200;
     private int BG;
     private int TEXT;
     private int MUTED;
@@ -69,9 +83,56 @@ public final class MainActivity extends Activity {
     private TextView sosSubtitleView;
     private TextView locationErrorMessage;
     private TextView connectionStripText;
+    private TextView permissionStatusView;
+    private TextView gpsStatusView;
+    private TextView bluetoothStatusView;
+    private TextView esp32LinkStatusView;
+    private TextView batteryStatusView;
+    private long lastFixTimeMillis;
+    private long trackingStartedAtMillis;
+    private String lastFixProvider;
+    private Float lastFixAccuracy;
+    private Integer lastFixSatellites;
+    private long sessionSampleCount;
+    private boolean trackingServiceRunning;
+    private boolean hasQualifyingFix;
+    private long batteryUpdatedAtMillis;
+    private boolean bluetoothReceiverRegistered;
+    private final BroadcastReceiver bluetoothStateReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                Log.d("TrailwatchStatus", "Bluetooth state changed: " + intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR));
+                updateBluetoothStatus();
+            }
+        }
+    };
+    private final Runnable gpsAgeUpdater = new Runnable() {
+        @Override public void run() {
+            updateGpsStatus();
+            mainHandler.postDelayed(this, 1000L);
+        }
+    };
+    private String[] pendingPermissions;
+    private boolean requestingBackgroundPermission;
+    private boolean batteryOptimizationPromptShown;
+    private int phoneBatteryPercent = -1;
+    private boolean phoneCharging;
     private Button trackButton;
     private Button exportButton;
+    private Button clearLogsButton;
+    private Button cancelSosButton;
     private Button simulatorButton;
+    private Button transportActionButton;
+    private Button pairDeviceButton;
+    private Spinner deviceSpinner;
+    private ArrayAdapter<String> deviceArrayAdapter;
+    private final List<BluetoothDevice> pairedBluetoothDevices = new ArrayList<>();
+    private final List<UsbDevice> supportedUsbDevices = new ArrayList<>();
+    private final List<String> transportDeviceLabels = new ArrayList<>();
+    private int selectedDeviceIndex = -1;
+    private boolean suppressDeviceCallback;
+    private boolean transportObserverRegistered;
+    private String pendingBluetoothAddress;
     private View sosTouchTarget;
     private ProgressBar gpsSpinner;
     private ProgressBar sosProgress;
@@ -93,6 +154,7 @@ public final class MainActivity extends Activity {
     private boolean sosHoldTriggered;
     private boolean suppressDesignCallback;
     private boolean changingModeSelection;
+    private TransportManager transportManager;
     private SharedPreferences prefs;
     private final Handler mainHandler = new Handler(android.os.Looper.getMainLooper());
     private final Runnable sosHoldAction = () -> {
@@ -123,6 +185,7 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         prefs = getSharedPreferences("hiker", MODE_PRIVATE);
+        transportManager = TransportManager.getInstance(getApplicationContext());
         resetSimulationState();
         setContentView(buildScreen());
         renderStoredState();
@@ -203,6 +266,16 @@ public final class MainActivity extends Activity {
                 getColor(R.color.tw_warn_text), false);
         strip.addView(connectionStripText, new LinearLayout.LayoutParams(0, -2, 1f));
         addBlock(page, strip);
+        permissionStatusView = text("", 12, MUTED, false);
+        addBlock(page, permissionStatusView);
+        gpsStatusView = text("GPS · permission unknown · services unknown · service STOPPED · no fix", 13, MUTED, false);
+        addBlock(page, gpsStatusView);
+        bluetoothStatusView = text("Phone Bluetooth · unknown", 13, MUTED, false);
+        addBlock(page, bluetoothStatusView);
+        esp32LinkStatusView = text("ESP32 Link · DISCONNECTED", 13, MUTED, false);
+        addBlock(page, esp32LinkStatusView);
+        batteryStatusView = text("Battery · —", 13, MUTED, false);
+        addBlock(page, batteryStatusView);
 
         locationErrorCard = buildLocationErrorCard();
         locationErrorCard.setVisibility(View.GONE);
@@ -259,6 +332,12 @@ public final class MainActivity extends Activity {
         safetyLp.topMargin = dp(10);
         gpsCard.addView(safetyView, safetyLp);
         safetyView.setVisibility(View.GONE);
+        cancelSosButton = button("Cancel SOS", R.drawable.tw_button_ghost);
+        LinearLayout.LayoutParams cancelSosLp = params(-1, -2);
+        cancelSosLp.topMargin = dp(8);
+        gpsCard.addView(cancelSosButton, cancelSosLp);
+        cancelSosButton.setVisibility(View.GONE);
+        cancelSosButton.setOnClickListener(v -> confirmCancelSos());
         addBlock(page, gpsCard);
 
         LinearLayout nodeCard = card();
@@ -280,31 +359,55 @@ public final class MainActivity extends Activity {
         addBlock(page, nodeCard);
 
         LinearLayout linkCard = card();
-        TextView linkLabel = label("PHONE-TO-BOARD LINK · PLANNING ONLY");
+        TextView linkLabel = label("ESP32 TRANSPORT");
         designSpinner = new Spinner(this);
         designSpinner.setId(View.generateViewId());
         designSpinner.setMinimumHeight(dp(48));
         linkLabel.setLabelFor(designSpinner.getId());
-        String[] designs = {"Choose a design…", "Bluetooth LE (Design A)", "USB-C OTG serial (Design B)"};
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, designs);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        designSpinner.setAdapter(adapter);
-        String savedDesign = prefs.getString("link_design", "");
+        String[] transportTypes = {"Bluetooth Classic SPP", "USB serial", "Simulated (TEST only)"};
+        ArrayAdapter<String> transportAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, transportTypes);
+        transportAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        designSpinner.setAdapter(transportAdapter);
         suppressDesignCallback = true;
-        designSpinner.setSelection("BLE".equals(savedDesign) ? 1 : "USB_OTG".equals(savedDesign) ? 2 : 0);
+        designSpinner.setSelection(transportManager.getSelectedType().ordinal());
         suppressDesignCallback = false;
         designSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                if (suppressDesignCallback) return;
-                if (position == 1) prefs.edit().putString("link_design", "BLE").apply();
-                else if (position == 2) prefs.edit().putString("link_design", "USB_OTG").apply();
-                else prefs.edit().remove("link_design").apply();
-                updateHardwareStatus();
+                if (suppressDesignCallback || position < 0 || position >= TransportType.values().length) return;
+                transportManager.selectType(TransportType.values()[position]);
+                refreshTransportDevices();
+                updateTransportActionButton();
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
         });
+        deviceSpinner = new Spinner(this);
+        deviceSpinner.setId(View.generateViewId());
+        deviceSpinner.setMinimumHeight(dp(48));
+        deviceArrayAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, transportDeviceLabels);
+        deviceArrayAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        deviceSpinner.setAdapter(deviceArrayAdapter);
+        deviceSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                if (!suppressDeviceCallback) selectedDeviceIndex = position;
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { selectedDeviceIndex = -1; }
+        });
+        LinearLayout transportButtons = new LinearLayout(this);
+        transportButtons.setOrientation(LinearLayout.HORIZONTAL);
+        pairDeviceButton = button("Pair device", R.drawable.tw_button_ghost);
+        pairDeviceButton.setOnClickListener(v -> startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)));
+        transportActionButton = button("Connect", R.drawable.tw_button_primary);
+        transportActionButton.setOnClickListener(v -> toggleEsp32Connection());
+        LinearLayout.LayoutParams pairLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        pairLp.rightMargin = dp(6);
+        transportButtons.addView(pairDeviceButton, pairLp);
+        LinearLayout.LayoutParams connectLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        connectLp.leftMargin = dp(6);
+        transportButtons.addView(transportActionButton, connectLp);
         linkCard.addView(linkLabel);
         linkCard.addView(designSpinner);
+        linkCard.addView(deviceSpinner);
+        linkCard.addView(transportButtons);
         addBlock(page, linkCard);
 
         LinearLayout inactivityCard = card();
@@ -460,6 +563,13 @@ public final class MainActivity extends Activity {
         EditText view = new EditText(this, null, 0, R.style.WidgetTrailwatchField);
         view.setId(View.generateViewId());
         view.setSingleLine(true);
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
+        view.setClickable(true);
+        view.setShowSoftInputOnFocus(true);
+        view.setInputType(decimal
+                ? android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+                : android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         view.setTextSize(16);
         view.setTextColor(TEXT);
         view.setHintTextColor(HINT);
@@ -537,6 +647,8 @@ public final class MainActivity extends Activity {
     }
 
     private LinearLayout buildUtilityRow() {
+        LinearLayout group = new LinearLayout(this);
+        group.setOrientation(LinearLayout.VERTICAL);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         simulatorButton = button("Simulator", R.drawable.tw_button_ghost);
@@ -553,7 +665,13 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams exportLp = new LinearLayout.LayoutParams(0, -2, 1f);
         exportLp.leftMargin = dp(6);
         row.addView(exportButton, exportLp);
-        return row;
+        group.addView(row, params(-1, -2));
+        clearLogsButton = button("Clear logs", R.drawable.tw_button_ghost);
+        clearLogsButton.setOnClickListener(v -> confirmClearLogs());
+        LinearLayout.LayoutParams clearLp = params(-1, -2);
+        clearLp.topMargin = dp(8);
+        group.addView(clearLogsButton, clearLp);
+        return group;
     }
 
     private Button button(String title, int background) {
@@ -640,8 +758,8 @@ public final class MainActivity extends Activity {
     private void updateConnectionStrip() {
         if (connectionStripText == null) return;
         boolean testMode = prefs.getBoolean("test_mode", true);
-        boolean connected = service != null && service.isTransportConnected();
-        boolean simulated = connected && service.isTransportSimulated();
+        boolean connected = transportManager != null && transportManager.isConnected();
+        boolean simulated = connected && transportManager.isSimulated();
         if (!connected) {
             connectionStripText.setText(testMode
                     ? "Radio link not set up. GPS/SOS stay on phone."
@@ -649,19 +767,19 @@ public final class MainActivity extends Activity {
         } else if (simulated) {
             connectionStripText.setText("SIMULATED link · no real ESP32. Nothing sent to Base Camp.");
         } else {
+            String transportName = transportManager.getSelectedType() == TransportType.BLUETOOTH
+                    ? "Bluetooth" : "USB";
             connectionStripText.setText(testMode
-                    ? "ESP32 link connected · TEST records remain local until firmware sends them."
-                    : "LIVE mode · ESP32 link connected. Base Camp delivery is not confirmed.");
+                    ? transportName + " link connected · PING/PONG verified. Payload commands are not defined."
+                    : "LIVE mode · " + transportName + " link connected · PING/PONG verified. Base Camp delivery is not confirmed.");
         }
     }
 
     private void showLocationError(String message) {
         if (locationErrorCard == null) return;
-        locationErrorMessage.setText("Allow location, including in the background, so tracking continues with the screen off.");
+        locationErrorMessage.setText(message == null ? "Permission is needed for this feature. Open app settings to change it." : message);
         locationErrorCard.setVisibility(View.VISIBLE);
-        if (message != null) {
-            locationErrorCard.setContentDescription("Location error. " + message);
-        }
+        locationErrorCard.setContentDescription(message == null ? "Permission required" : message);
     }
 
     private boolean onSosTouch(View view, MotionEvent event) {
@@ -710,6 +828,7 @@ public final class MainActivity extends Activity {
             return;
         }
         prefs.edit().putString("node_id", nodeId).putBoolean("flag_emergency", true).apply();
+        cancelSosButton.setVisibility(View.VISIBLE);
         if (service != null) {
             service.requestManualSOS();
             if (!service.isTransportConnected() || service.isTransportSimulated()) sosErrorCard.setVisibility(View.VISIBLE);
@@ -727,6 +846,33 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void confirmCancelSos() {
+        new AlertDialog.Builder(this)
+                .setTitle("Cancel SOS?")
+                .setMessage("Clear the emergency flag stored on this phone? Delivery is still unconfirmed.")
+                .setNegativeButton("Keep SOS", null)
+                .setPositiveButton("Cancel SOS", (dialog, which) -> cancelSos())
+                .show();
+    }
+
+    private void cancelSos() {
+        String message = "SOS cancelled on this phone · delivery not confirmed";
+        if (service != null) {
+            service.cancelEmergency();
+        } else {
+            prefs.edit().putBoolean("flag_emergency", false)
+                    .putString("last_event_type", "SOS_CANCELLED")
+                    .putString("last_event_message", message)
+                    .apply();
+            appendLocalEvent("SOS_CANCELLED", message, false);
+            safetyView.setText(message);
+            safetyView.setTextColor(GREEN);
+            safetyView.setVisibility(View.VISIBLE);
+        }
+        cancelSosButton.setVisibility(View.GONE);
+        sosErrorCard.setVisibility(View.GONE);
+    }
+
     private void onTrackPressed() {
         if (prefs.getBoolean("tracking_active", false)) {
             if (service != null) service.stopTracking();
@@ -742,19 +888,9 @@ public final class MainActivity extends Activity {
         }
         if (!saveMovementThreshold()) return;
         prefs.edit().putString("node_id", nodeId).apply();
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            requestedStart = true;
-            if (Build.VERSION.SDK_INT >= 33) {
-                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.POST_NOTIFICATIONS}, LOCATION_PERMISSION_REQUEST);
-            } else {
-                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_PERMISSION_REQUEST);
-            }
-            return;
-        }
-        locationErrorCard.setVisibility(View.GONE);
-        sosErrorCard.setVisibility(View.GONE);
-        warnIfNotificationsOff();
-        startTrackingService(nodeId);
+        requestedStart = true;
+
+        requestForegroundLocationWithExplanation();
     }
 
     private boolean saveMovementThreshold() {
@@ -789,6 +925,7 @@ public final class MainActivity extends Activity {
             return;
         }
         locationErrorCard.setVisibility(View.GONE);
+        hasQualifyingFix = false;
         Intent intent = new Intent(this, LocationTrackingService.class).putExtra("node_id", nodeId);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
         bindToTrackingService();
@@ -805,7 +942,22 @@ public final class MainActivity extends Activity {
             service = ((LocationTrackingService.LocalBinder) binder).getService();
             service.setListener(new LocationTrackingService.Listener() {
                 @Override public void onSample(GpsSample sample, long records) { showSample(sample, records); }
+                @Override public void onGpsFix(Location location, Integer satellites, long records) {
+                    lastFixTimeMillis = System.currentTimeMillis();
+                    Log.d("TrailwatchStatus", "GPS fix provider=" + location.getProvider() + " accuracyMeters=" + (location.hasAccuracy() ? location.getAccuracy() : "unknown") + " satellites=" + satellites + " samples=" + records);
+                    updateGpsStatus(location, satellites, records);
+                }
+                @Override public void onBatteryUpdate(int percent, boolean charging, long updatedAtMillis) {
+                    phoneBatteryPercent = percent;
+                    phoneCharging = charging;
+                    batteryUpdatedAtMillis = updatedAtMillis;
+                    Log.d("TrailwatchStatus", "Battery update percent=" + percent + " charging=" + charging);
+                    updateBatteryStatus();
+                }
                 @Override public void onStatus(String message, boolean active) {
+                    trackingServiceRunning = active;
+                    trackingStartedAtMillis = active ? System.currentTimeMillis() : trackingStartedAtMillis;
+                    updateGpsStatus();
                     if (!active && service.isTransportSimulated()) service.installTransport(null, PhoneLinkDesign.BLE);
                     if (active) {
                         showLoadingState();
@@ -833,7 +985,13 @@ public final class MainActivity extends Activity {
                     safetyView.setText(message);
                     safetyView.setVisibility(View.VISIBLE);
                     safetyView.setTextColor(urgent ? ERROR : flags.lowBattery ? AMBER : GREEN);
-                    if ("SOS_PENDING".equals(type) && (!service.isTransportConnected() || service.isTransportSimulated())) sosErrorCard.setVisibility(View.VISIBLE);
+                    if ("SOS_PENDING".equals(type)) {
+                        cancelSosButton.setVisibility(View.VISIBLE);
+                        if (!service.isTransportConnected() || service.isTransportSimulated()) sosErrorCard.setVisibility(View.VISIBLE);
+                    } else if ("SOS_CANCELLED".equals(type)) {
+                        cancelSosButton.setVisibility(View.GONE);
+                        sosErrorCard.setVisibility(View.GONE);
+                    }
                     updateHardwareStatus();
                     if ("OFF_TRAIL".equals(type) || "STORM_TURN_BACK".equals(type) || "SOS_RECEIVED".equals(type)) showSafetyDialog(message);
                 }
@@ -852,15 +1010,19 @@ public final class MainActivity extends Activity {
 
     private void showSample(GpsSample s, long records) {
         String accuracy = s.accuracyMeters == null ? "Unknown" : String.format(Locale.US, "%.1f m", s.accuracyMeters);
+        String quality = s.quality;
+        if (s.stale) quality += " · stale";
+        if (s.mock) quality += " · mock";
         String sats = s.satellitesUsed == null ? "Sats —" : s.satellitesUsed + " sats";
         String battery = s.phoneBatteryPercent == null ? "Phone —" : "Phone " + s.phoneBatteryPercent + "%";
-        stateView.setText("Tracking");
+        if (s.qualifiesAsInitialFix()) hasQualifyingFix = true;
+        stateView.setText(hasQualifyingFix ? "Tracking" : "Waiting for GPS fix…");
         gpsView.setText(String.format(Locale.US, "%.6f, %.6f  ·  %s  ·  %s", s.latitude, s.longitude, sats, battery));
-        fixValue.setText(accuracy);
+        fixValue.setText(quality + " · " + accuracy);
         recordsValue.setText(Long.toString(records));
         taggedValue.setText(s.flags != null && s.flags.testMode ? "TEST" : "REAL");
         taggedValue.setTextColor(s.flags != null && s.flags.testMode ? AMBER : GREEN);
-        gpsSpinner.setVisibility(View.GONE);
+        gpsSpinner.setVisibility(hasQualifyingFix ? View.GONE : View.VISIBLE);
         skeletonLong.setVisibility(View.GONE);
         skeletonShort.setVisibility(View.GONE);
     }
@@ -926,20 +1088,25 @@ public final class MainActivity extends Activity {
             safetyView.setText(lastSafetyMessage);
             safetyView.setVisibility(View.VISIBLE);
         }
-        if (prefs.getBoolean("flag_emergency", false)) {
+        boolean emergencyPending = prefs.getBoolean("flag_emergency", false);
+        cancelSosButton.setVisibility(emergencyPending ? View.VISIBLE : View.GONE);
+        if (emergencyPending) {
             safetyView.setText("SOS PENDING · delivery not confirmed");
             safetyView.setVisibility(View.VISIBLE);
-            if (service == null || !service.isTransportConnected() || service.isTransportSimulated()) sosErrorCard.setVisibility(View.VISIBLE);
+            boolean showNotSentCard = service == null || !service.isTransportConnected() || service.isTransportSimulated();
+            sosErrorCard.setVisibility(showNotSentCard ? View.VISIBLE : View.GONE);
+        } else {
+            sosErrorCard.setVisibility(View.GONE);
+            if (prefs.getBoolean("flag_link_lost", false)) { safetyView.setText("LINK LOST"); safetyView.setVisibility(View.VISIBLE); }
+            else if (prefs.getBoolean("flag_low_battery", false)) { safetyView.setText("Phone battery below 20%"); safetyView.setVisibility(View.VISIBLE); }
+            else if (prefs.getBoolean("flag_turn_back_received", false)) { safetyView.setText("STORM - TURN BACK received"); safetyView.setVisibility(View.VISIBLE); }
         }
-        else if (prefs.getBoolean("flag_link_lost", false)) { safetyView.setText("LINK LOST"); safetyView.setVisibility(View.VISIBLE); }
-        else if (prefs.getBoolean("flag_low_battery", false)) { safetyView.setText("Phone battery below 20%"); safetyView.setVisibility(View.VISIBLE); }
-        else if (prefs.getBoolean("flag_turn_back_received", false)) { safetyView.setText("STORM - TURN BACK received"); safetyView.setVisibility(View.VISIBLE); }
         updateNodeIdState(false);
         updateModeDisplay();
     }
 
     private void showLoadingState() {
-        stateView.setText("Finding GPS…");
+        stateView.setText("Waiting for GPS fix…");
         gpsView.setText("Move to open sky. Records start at first fix.");
         gpsSpinner.setVisibility(View.VISIBLE);
         skeletonLong.setVisibility(View.VISIBLE);
@@ -1153,44 +1320,457 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == BLUETOOTH_ENABLE_REQUEST) {
+            if (result == RESULT_OK && pendingBluetoothAddress != null) {
+                transportManager.connectBluetooth(pendingBluetoothAddress);
+            } else {
+                transportManager.reportError(TransportType.BLUETOOTH, "Phone Bluetooth was not enabled");
+            }
+            pendingBluetoothAddress = null;
+            return;
+        }
         if (request != EXPORT_REQUEST || result != RESULT_OK || data == null || data.getData() == null) return;
+        boolean exported = false;
         try (FileInputStream in = new FileInputStream(new LocalSampleStore(this).getFile());
              OutputStream out = getContentResolver().openOutputStream(data.getData(), "wt")) {
             if (out == null) throw new IllegalStateException("Could not open export destination");
             byte[] buffer = new byte[8192]; int n;
             while ((n = in.read(buffer)) >= 0) out.write(buffer, 0, n);
-            Toast.makeText(this, "GPS and safety log exported", Toast.LENGTH_SHORT).show();
+            exported = true;
         } catch (Exception e) {
             Toast.makeText(this, "Export failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+        if (exported) {
+            Toast.makeText(this, "GPS and safety log exported", Toast.LENGTH_SHORT).show();
+            askToClearAfterExport();
+        }
     }
 
-    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
-        super.onRequestPermissionsResult(request, permissions, results);
-        if (request != LOCATION_PERMISSION_REQUEST) return;
-        boolean granted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-        if (granted && requestedStart) startTrackingService(prefs.getString("node_id", ""));
-        else if (requestedStart) showLocationError("Location permission denied");
-        requestedStart = false;
-        warnIfNotificationsOff();
-    }
-
-    private void warnIfNotificationsOff() {
-        if (Build.VERSION.SDK_INT < 33
-                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-                || notificationNoticeShown) return;
-        notificationNoticeShown = true;
+    private void confirmClearLogs() {
         new AlertDialog.Builder(this)
-                .setTitle("Notifications are off")
-                .setMessage("GPS tracking can still run, but the ARE YOU OK? prompt and safety alerts may not show when the app is in the background. Turn notifications on in Settings.")
-                .setPositiveButton("Open settings", (dialog, which) -> startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())))
-                .setNegativeButton("Continue", null)
+                .setTitle("Clear local logs?")
+                .setMessage("This removes the GPS and safety records saved on this phone. This cannot be undone.")
+                .setNegativeButton("Keep logs", null)
+                .setPositiveButton("Continue", (dialog, which) -> confirmDeleteLogs())
                 .show();
+    }
+
+    private void askToClearAfterExport() {
+        new AlertDialog.Builder(this)
+                .setTitle("Export complete")
+                .setMessage("Would you also like to clear the local copy from this phone?")
+                .setNegativeButton("Keep local copy", null)
+                .setPositiveButton("Continue", (dialog, which) -> confirmDeleteLogs())
+                .show();
+    }
+
+    private void confirmDeleteLogs() {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete all local logs?")
+                .setMessage("Confirm permanent deletion of every saved GPS sample and safety event.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete logs", (dialog, which) -> clearLocalLogs())
+                .show();
+    }
+
+    private void clearLocalLogs() {
+        boolean cleared;
+        if (service != null) {
+            cleared = service.clearLocalLog();
+        } else {
+            java.io.File logFile = new LocalSampleStore(this).getFile();
+            cleared = !logFile.exists() || logFile.delete();
+        }
+        if (!cleared) {
+            Toast.makeText(this, "Could not clear local logs", Toast.LENGTH_LONG).show();
+            return;
+        }
+        sessionSampleCount = 0;
+        recordsValue.setText("0");
+        if (!trackingServiceRunning) gpsView.setText("No records yet");
+        updateGpsStatus();
+        Toast.makeText(this, "Local logs cleared", Toast.LENGTH_SHORT).show();
+    }
+
+    private void requestForegroundLocationWithExplanation() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            continuePermissionFlow();
+            return;
+        }
+        explainAndRequest("Location permission", "GPS tracking uses your location to record the hiker's position.",
+                new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+    }
+
+    private void continuePermissionFlow() {
+        if (Build.VERSION.SDK_INT >= 29 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            explainAndRequest("Background location", "Background location lets GPS tracking continue while the screen is off.",
+                    new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION});
+            return;
+        }
+        requestOptionalPermissions();
+    }
+
+    private void requestOptionalPermissions() {
+        java.util.ArrayList<String> missing = new java.util.ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) missing.add(Manifest.permission.POST_NOTIFICATIONS);
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) missing.add(Manifest.permission.BLUETOOTH_SCAN);
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) missing.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (missing.isEmpty()) { finishPermissionFlow(); return; }
+        String reason = missing.get(0).equals(Manifest.permission.POST_NOTIFICATIONS)
+                ? "Notifications are used for safety alerts and the foreground tracking service."
+                : "Bluetooth permissions are used to connect to the ESP32 board. GPS-only tracking still works if denied.";
+        explainAndRequest("Permission needed", reason, missing.toArray(new String[0]));
+    }
+
+    private void explainAndRequest(String title, String message, String[] permissions) {
+        pendingPermissions = permissions;
+        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setPositiveButton("Continue", (dialog, which) -> requestPermissions(pendingPermissions, LOCATION_PERMISSION_REQUEST))
+                .setNegativeButton("Not now", (dialog, which) -> onPermissionDenied(permissions[0]))
+                .show();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(request, permissions, grantResults);
+        if (request == BLUETOOTH_PERMISSION_REQUEST) {
+            handleBluetoothPermissionResult(grantResults);
+            return;
+        }
+        if (request != LOCATION_PERMISSION_REQUEST) return;
+        String denied = null;
+        for (int i = 0; i < grantResults.length; i++) if (grantResults[i] != PackageManager.PERMISSION_GRANTED) { denied = permissions[i]; break; }
+        if (denied != null) { onPermissionDenied(denied); return; }
+        if (requestingBackgroundPermission) requestingBackgroundPermission = false;
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            onPermissionDenied(Manifest.permission.ACCESS_FINE_LOCATION);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 29 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestingBackgroundPermission = true;
+            continuePermissionFlow();
+            return;
+        }
+        requestOptionalPermissions();
+    }
+
+    private void onPermissionDenied(String permission) {
+        requestedStart = false;
+        String label = permission.equals(Manifest.permission.POST_NOTIFICATIONS) ? "Notifications permission denied." : permission.startsWith("android.permission.BLUETOOTH") ? "Bluetooth permission denied; GPS-only mode is available." : "Location permission denied.";
+        showLocationError(label + " Open app settings to change permissions.");
+        updatePermissionStatus();
+        if (permission.startsWith("android.permission.BLUETOOTH") || permission.equals(Manifest.permission.POST_NOTIFICATIONS)) finishPermissionFlow();
+    }
+
+    private void finishPermissionFlow() {
+        updatePermissionStatus();
+        if (requestedStart && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            requestedStart = false;
+            String id = prefs.getString("node_id", "");
+            if (gpsEnabled()) startTrackingService(id);
+        }
+    }
+
+    private boolean gpsEnabled() {
+        android.location.LocationManager manager = (android.location.LocationManager) getSystemService(LOCATION_SERVICE);
+        if (manager != null && manager.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)) return true;
+        new AlertDialog.Builder(this).setTitle("Turn on GPS").setMessage("GPS must be on to track the hiker's location.")
+                .setPositiveButton("Settings", (dialog, which) -> startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)))
+                .setNegativeButton("Cancel", null).show();
+        return false;
+    }
+
+    private void updatePermissionStatus() {
+        if (permissionStatusView == null) return;
+        String loc = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ? "Location: on" : "Location: off";
+        String bg = Build.VERSION.SDK_INT < 29 || checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED ? "Background: on" : "Background: off";
+        String notify = Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ? "Notifications: on" : "Notifications: off";
+        boolean bt = Build.VERSION.SDK_INT >= 31
+                ? checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                : checkSelfPermission(Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED;
+        permissionStatusView.setText(loc + " · " + bg + " · " + notify + " · Bluetooth: " + (bt ? "permission on" : "permission off"));
+    }
+
+    private void updateGpsStatus() {
+        LocationManager manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        boolean gpsOn = manager != null && manager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        boolean permission = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        long reference = lastFixTimeMillis > 0 ? lastFixTimeMillis : trackingStartedAtMillis;
+        long age = reference > 0 ? Math.max(0, (System.currentTimeMillis() - reference) / 1000L) : -1;
+        String fix = age < 0 ? "no fix yet" : "last fix " + age + " s ago";
+        String provider = lastFixProvider == null ? "" : " · " + lastFixProvider;
+        gpsStatusView.setText("GPS · permission " + (permission ? "granted" : "denied")
+                + " · services " + (gpsOn ? "ON" : "OFF")
+                + " · tracking service " + (trackingServiceRunning ? "RUNNING" : "STOPPED")
+                + provider + " · " + (lastFixAccuracy == null ? "accuracy —" : String.format(Locale.US, "accuracy %.1f m", lastFixAccuracy))
+                + " · " + (lastFixSatellites == null ? "satellites —" : "satellites " + lastFixSatellites)
+                + " · " + fix + " · samples " + sessionSampleCount);
+        gpsStatusView.setTextColor(age > 30 ? AMBER : MUTED);
+    }
+
+    private void updateGpsStatus(Location location, Integer satellites, long records) {
+        String rawProvider = location.getProvider();
+        lastFixProvider = LocationManager.GPS_PROVIDER.equals(rawProvider) ? "GPS satellite"
+                : LocationManager.NETWORK_PROVIDER.equals(rawProvider) ? "network"
+                : "fused".equalsIgnoreCase(rawProvider) ? "fused" : rawProvider;
+        lastFixAccuracy = location.hasAccuracy() ? location.getAccuracy() : null;
+        lastFixSatellites = satellites;
+        lastFixTimeMillis = System.currentTimeMillis();
+        sessionSampleCount = records;
+        updateGpsStatus();
+    }
+
+    private void updateBluetoothStatus() {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        String adapterState;
+        try { adapterState = adapter == null ? "not supported" : adapter.isEnabled() ? "ON" : "OFF"; }
+        catch (SecurityException denied) { adapterState = "permission denied"; }
+        bluetoothStatusView.setText("Phone Bluetooth · " + adapterState);
+    }
+
+    private void refreshTransportDevices() {
+        if (transportManager == null || deviceArrayAdapter == null) return;
+        pairedBluetoothDevices.clear();
+        supportedUsbDevices.clear();
+        transportDeviceLabels.clear();
+        TransportType type = transportManager.getSelectedType();
+        int selected = -1;
+        if (type == TransportType.BLUETOOTH) {
+            pairedBluetoothDevices.addAll(transportManager.getPairedBluetoothDevices());
+            String lastAddress = prefs.getString(TransportManager.PREF_LAST_BLUETOOTH_ADDRESS, "");
+            for (int i = 0; i < pairedBluetoothDevices.size(); i++) {
+                BluetoothDevice device = pairedBluetoothDevices.get(i);
+                String name = safeBluetoothName(device);
+                transportDeviceLabels.add(name + " · " + device.getAddress());
+                if (device.getAddress().equals(lastAddress)) selected = i;
+            }
+            if (pairedBluetoothDevices.isEmpty()) transportDeviceLabels.add("No paired devices · pair ESP32_Tracker");
+        } else if (type == TransportType.USB) {
+            supportedUsbDevices.addAll(transportManager.getSupportedUsbDevices());
+            for (int i = 0; i < supportedUsbDevices.size(); i++) {
+                UsbDevice device = supportedUsbDevices.get(i);
+                transportDeviceLabels.add(String.format(Locale.US, "USB %04X:%04X · device %d",
+                        device.getVendorId(), device.getProductId(), device.getDeviceId()));
+            }
+            if (supportedUsbDevices.isEmpty()) transportDeviceLabels.add("No supported USB serial device found");
+            else selected = 0;
+        } else {
+            transportDeviceLabels.add("SIMULATED · no real ESP32");
+            selected = 0;
+        }
+        suppressDeviceCallback = true;
+        deviceArrayAdapter.clear();
+        deviceArrayAdapter.addAll(transportDeviceLabels);
+        deviceArrayAdapter.notifyDataSetChanged();
+        selectedDeviceIndex = selected;
+        if (!transportDeviceLabels.isEmpty()) deviceSpinner.setSelection(selected >= 0 ? selected : 0);
+        suppressDeviceCallback = false;
+        deviceSpinner.setEnabled(type != TransportType.SIMULATED
+                && ((type == TransportType.BLUETOOTH && !pairedBluetoothDevices.isEmpty())
+                || (type == TransportType.USB && !supportedUsbDevices.isEmpty())));
+        pairDeviceButton.setVisibility(type == TransportType.BLUETOOTH ? View.VISIBLE : View.GONE);
+        updateTransportActionButton();
+    }
+
+    private void updateTransportActionButton() {
+        if (transportActionButton == null || transportManager == null) return;
+        ConnectionState state = transportManager.getState();
+        transportActionButton.setText(state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING
+                ? "Disconnect" : state == ConnectionState.ERROR ? "Retry connect" : "Connect");
+    }
+
+    private void toggleEsp32Connection() {
+        ConnectionState state = transportManager.getState();
+        if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING) {
+            transportManager.disconnect();
+            return;
+        }
+        switch (transportManager.getSelectedType()) {
+            case BLUETOOTH:
+                requestBluetoothPermissionOrConnect();
+                break;
+            case USB:
+                if (selectedDeviceIndex < 0 || selectedDeviceIndex >= supportedUsbDevices.size()) {
+                    transportManager.reportError(TransportType.USB, "Connect a supported USB serial adapter and retry");
+                } else {
+                    transportManager.connectUsb(supportedUsbDevices.get(selectedDeviceIndex).getDeviceId(),
+                            prefs.getInt("esp32_usb_baud_rate", DEFAULT_USB_BAUD_RATE));
+                }
+                break;
+            case SIMULATED:
+                if (!prefs.getBoolean("test_mode", true)) {
+                    transportManager.reportError(TransportType.SIMULATED, "Simulated transport is available only in TEST mode");
+                } else {
+                    transportManager.connectSimulated();
+                }
+                break;
+        }
+    }
+
+    private void requestBluetoothPermissionOrConnect() {
+        if (Build.VERSION.SDK_INT >= 31
+                && (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED)) {
+            new AlertDialog.Builder(this).setTitle("Bluetooth permission")
+                    .setMessage("Bluetooth permissions let Trailwatch list paired devices and connect to ESP32_Tracker. The app uses Classic Bluetooth SPP.")
+                    .setNegativeButton("Not now", null)
+                    .setPositiveButton("Continue", (dialog, which) -> requestPermissions(new String[]{
+                            Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN
+                    }, BLUETOOTH_PERMISSION_REQUEST))
+                    .show();
+            return;
+        }
+        connectSelectedBluetooth();
+    }
+
+    private void connectSelectedBluetooth() {
+        if (selectedDeviceIndex < 0 || selectedDeviceIndex >= pairedBluetoothDevices.size()) {
+            transportManager.reportError(TransportType.BLUETOOTH, "No paired device selected. Pair ESP32_Tracker in Bluetooth settings.");
+            return;
+        }
+        BluetoothDevice device = pairedBluetoothDevices.get(selectedDeviceIndex);
+        pendingBluetoothAddress = device.getAddress();
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        try {
+            if (adapter == null) {
+                transportManager.reportError(TransportType.BLUETOOTH, "Bluetooth is not supported on this phone");
+            } else if (!adapter.isEnabled()) {
+                startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), BLUETOOTH_ENABLE_REQUEST);
+            } else {
+                transportManager.connectBluetooth(pendingBluetoothAddress);
+            }
+        } catch (SecurityException denied) {
+            transportManager.reportError(TransportType.BLUETOOTH, "Bluetooth permission denied; grant it and retry");
+        }
+    }
+
+    private void handleBluetoothPermissionResult(int[] grantResults) {
+        boolean granted = grantResults.length == 2
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                && grantResults[1] == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            refreshTransportDevices();
+            connectSelectedBluetooth();
+        } else {
+            transportManager.reportError(TransportType.BLUETOOTH, "Bluetooth permission denied · grant permission and retry");
+            new AlertDialog.Builder(this).setTitle("Bluetooth permission denied")
+                    .setMessage("Pair listing and ESP32 SPP connection need Bluetooth permissions. You can retry or choose USB serial.")
+                    .setNegativeButton("Later", null)
+                    .setPositiveButton("Retry", (dialog, which) -> requestBluetoothPermissionOrConnect())
+                    .show();
+        }
+    }
+
+    private String safeBluetoothName(BluetoothDevice device) {
+        try {
+            String name = device.getName();
+            return name == null || name.trim().isEmpty() ? "Bluetooth device" : name;
+        } catch (SecurityException denied) {
+            return "Bluetooth device";
+        }
+    }
+
+    @Override public void onTransportStateChanged(TransportType type, ConnectionState state,
+                                                   String message, String deviceName) {
+        if (!transportObserverRegistered) return;
+        runOnUiThread(() -> {
+            if (!transportObserverRegistered || esp32LinkStatusView == null) return;
+            if (designSpinner != null && transportManager != null
+                    && designSpinner.getSelectedItemPosition() != type.ordinal()) {
+                suppressDesignCallback = true;
+                designSpinner.setSelection(type.ordinal());
+                suppressDesignCallback = false;
+            }
+            String label = type == TransportType.BLUETOOTH ? "Bluetooth"
+                    : type == TransportType.USB ? "USB" : "SIMULATED";
+            String text = "ESP32 Link · " + state + " · " + label;
+            if (deviceName != null && !deviceName.isEmpty()) text += " · " + deviceName;
+            if (message != null && !message.isEmpty()) text += " · " + message;
+            esp32LinkStatusView.setText(text);
+            esp32LinkStatusView.setTextColor(state == ConnectionState.ERROR ? ERROR
+                    : state == ConnectionState.CONNECTED ? GREEN
+                    : state == ConnectionState.CONNECTING ? AMBER : MUTED);
+            updateTransportActionButton();
+            updateConnectionStrip();
+        });
+    }
+
+    @Override public void onDownlink(HikerDownlink message) { }
+
+    @Override public void onReplySlotClosed(boolean replyReceived) { }
+
+    private void updateBatteryStatus() {
+        if (batteryStatusView == null) return;
+        String updated = batteryUpdatedAtMillis == 0 ? "not updated" : new java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(new java.util.Date(batteryUpdatedAtMillis));
+        batteryStatusView.setText("Battery · " + (phoneBatteryPercent < 0 ? "—" : phoneBatteryPercent + "%")
+                + " · " + (phoneCharging ? "charging" : "not charging") + " · updated " + updated);
+    }
+
+    private void updateBatteryFromStickyIntent() {
+        Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (battery != null) {
+            int level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+            int scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
+            phoneBatteryPercent = level >= 0 && scale > 0 ? Math.round(level * 100f / scale) : -1;
+            phoneCharging = battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            batteryUpdatedAtMillis = System.currentTimeMillis();
+            Log.d("TrailwatchStatus", "Battery update percent=" + phoneBatteryPercent + " charging=" + phoneCharging);
+        }
+        updateBatteryStatus();
+        updatePermissionStatus();
+    }
+
+    private void maybePromptBatteryOptimization() {
+        if (batteryOptimizationPromptShown || Build.VERSION.SDK_INT < 23) return;
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+        batteryOptimizationPromptShown = true;
+        new AlertDialog.Builder(this).setTitle("Battery optimization")
+                .setMessage("Set Trailwatch to Unrestricted in battery settings so background GPS tracking is less likely to be stopped.")
+                .setPositiveButton("Open settings", (dialog, which) -> startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)))
+                .setNegativeButton("Later", null).show();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        updateBatteryFromStickyIntent();
+        updatePermissionStatus();
+        updateGpsStatus();
+        updateBluetoothStatus();
+        refreshTransportDevices();
+        updateConnectionStrip();
+        mainHandler.removeCallbacks(gpsAgeUpdater);
+        mainHandler.post(gpsAgeUpdater);
+        if (!bluetoothReceiverRegistered) {
+            registerReceiver(bluetoothStateReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            bluetoothReceiverRegistered = true;
+        }
+        maybePromptBatteryOptimization();
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            android.bluetooth.BluetoothAdapter adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null && !adapter.isEnabled()) new AlertDialog.Builder(this).setTitle("Turn on Bluetooth").setMessage("Bluetooth can connect to the ESP32 board; GPS-only tracking remains available.")
+                    .setPositiveButton("Settings", (dialog, which) -> startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)))
+                    .setNegativeButton("Not now", null).show();
+        }
+    }
+
+    @Override protected void onPause() {
+        mainHandler.removeCallbacks(gpsAgeUpdater);
+        if (bluetoothReceiverRegistered) {
+            unregisterReceiver(bluetoothStateReceiver);
+            bluetoothReceiverRegistered = false;
+        }
+        super.onPause();
     }
 
     @Override protected void onStart() {
         super.onStart();
+        transportObserverRegistered = true;
+        transportManager.addListener(this);
+        refreshTransportDevices();
+        transportManager.autoConnectLastBluetooth();
         if (prefs.getBoolean("tracking_active", false)) {
             String nodeId = prefs.getString("node_id", "");
             if (nodeId.matches("[A-Za-z0-9_-]{1,32}")) startTrackingService(nodeId);
@@ -1211,6 +1791,8 @@ public final class MainActivity extends Activity {
             unbindService(connection);
             bound = false;
         }
+        transportObserverRegistered = false;
+        transportManager.removeListener(this);
         service = null;
         super.onStop();
     }

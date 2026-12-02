@@ -67,6 +67,13 @@ public final class HikerSafetyState {
                 : "Inactivity emergency set · ESP32 delivery is not confirmed", true);
     }
 
+    public boolean cancelEmergency() {
+        if (!emergencyPending) return false;
+        emergencyPending = false;
+        emit("SOS_CANCELLED", "SOS cancelled on this phone · delivery not confirmed", false);
+        return true;
+    }
+
     public void onDownlink(HikerDownlink message) {
         if (message == null || message.type == null) return;
         switch (message.type) {

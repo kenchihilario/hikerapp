@@ -1,6 +1,7 @@
 package ph.trailwatch.hikerphone;
 
 import android.location.Location;
+import android.os.Build;
 import org.json.JSONException;
 import org.json.JSONObject;
 import java.time.Instant;
@@ -12,6 +13,13 @@ public final class GpsSample {
     public final double latitude;
     public final double longitude;
     public final Float accuracyMeters;
+    public final Float speedMetersPerSecond;
+    public final Float bearingDegrees;
+    public final Double altitudeMeters;
+    public final String provider;
+    public final String quality;
+    public final boolean stale;
+    public final boolean mock;
     public final Integer satellitesUsed;
     public final Integer phoneBatteryPercent;
     public final HikerFlags flags;
@@ -22,9 +30,29 @@ public final class GpsSample {
         this.latitude = location.getLatitude();
         this.longitude = location.getLongitude();
         this.accuracyMeters = location.hasAccuracy() ? location.getAccuracy() : null;
+        this.speedMetersPerSecond = location.hasSpeed() ? location.getSpeed() : null;
+        this.bearingDegrees = location.hasBearing() ? location.getBearing() : null;
+        this.altitudeMeters = location.hasAltitude() ? location.getAltitude() : null;
+        this.provider = location.getProvider();
+        long ageMillis = System.currentTimeMillis() - location.getTime();
+        this.stale = ageMillis > 10_000L;
+        this.mock = Build.VERSION.SDK_INT >= 31 ? location.isMock() : location.isFromMockProvider();
+        if (stale || mock || accuracyMeters == null || !Float.isFinite(accuracyMeters)
+                || accuracyMeters > 50f) {
+            this.quality = "POOR";
+        } else if (accuracyMeters <= 15f) {
+            this.quality = "GOOD";
+        } else {
+            this.quality = "FAIR";
+        }
         this.satellitesUsed = satellitesUsed;
         this.phoneBatteryPercent = batteryPercent;
         this.flags = flags;
+    }
+
+    public boolean qualifiesAsInitialFix() {
+        return !stale && !mock && accuracyMeters != null && Float.isFinite(accuracyMeters)
+                && accuracyMeters < 50f;
     }
 
     public JSONObject toJson() throws JSONException {
@@ -36,6 +64,13 @@ public final class GpsSample {
         row.put("latitude", latitude);
         row.put("longitude", longitude);
         row.put("gps_accuracy_m", accuracyMeters == null ? JSONObject.NULL : accuracyMeters);
+        row.put("gps_speed_mps", speedMetersPerSecond == null ? JSONObject.NULL : speedMetersPerSecond);
+        row.put("gps_bearing_deg", bearingDegrees == null ? JSONObject.NULL : bearingDegrees);
+        row.put("gps_altitude_m", altitudeMeters == null ? JSONObject.NULL : altitudeMeters);
+        row.put("gps_provider", provider == null ? JSONObject.NULL : provider);
+        row.put("gps_quality", quality);
+        row.put("gps_stale", stale);
+        row.put("gps_mock", mock);
         row.put("satellites_used_in_fix", satellitesUsed == null ? JSONObject.NULL : satellitesUsed);
         row.put("phone_battery_percent", phoneBatteryPercent == null ? JSONObject.NULL : phoneBatteryPercent);
         if (flags != null) {
