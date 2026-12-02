@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CP210x, CH340, and FTDI USB-to-serial bridges commonly used on ESP32 boards. -->
+    <usb-device vendor-id="4292" />
+    <usb-device vendor-id="6790" />
+    <usb-device vendor-id="1027" />
+    <!-- Generic CDC ACM control interface. -->
+    <usb-device class="2" subclass="2" />
+</resources>

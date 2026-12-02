@@ -1,5 +1,7 @@
 package ph.trailwatch.hikerphone;
 
+import android.util.Log;
+
 import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -28,9 +30,13 @@ import org.json.JSONObject;
 public final class LocationTrackingService extends Service {
     public interface Listener {
         void onSample(GpsSample sample, long recordCount);
+        void onGpsFix(Location location, Integer satellitesUsed, long recordCount);
+        void onBatteryUpdate(int percent, boolean charging, long updatedAtMillis);
         void onStatus(String message, boolean active);
         void onSafetyEvent(String eventType, String message, boolean urgent, HikerFlags flags);
         void onInactivityPrompt(long secondsRemaining);
+        default void onTransportStateChanged(TransportType type, ConnectionState state,
+                                             String message, String deviceName) { }
     }
 
     private static final String TRACKING_CHANNEL_ID = "gps_tracking";
@@ -48,10 +54,35 @@ public final class LocationTrackingService extends Service {
     private LocalSampleStore store;
     private HikerSafetyState safetyState;
     private InactivityMonitor inactivityMonitor;
-    private Esp32Transport transport; // Installed only by a future firmware-matched adapter.
+    private TransportManager transportManager;
     private boolean active;
     private boolean batteryReceiverRegistered;
     private long recordCount;
+    private long sessionRecordCount;
+
+    private final TransportManager.Listener transportObserver = new TransportManager.Listener() {
+        @Override public void onTransportStateChanged(TransportType type, ConnectionState state,
+                                                      String message, String deviceName) {
+            if (state == ConnectionState.CONNECTED) {
+                String connectedMessage = type == TransportType.SIMULATED
+                        ? "SIMULATED link · no real ESP32"
+                        : type.name() + " link connected · PING/PONG verified";
+                publishSafetyEvent("BOARD_CONNECTED", connectedMessage, false);
+            } else if (state == ConnectionState.ERROR) {
+                String errorMessage = type == TransportType.SIMULATED
+                        ? "SIMULATED link · no real ESP32 · " + message : message;
+                publishSafetyEvent("BOARD_ERROR", errorMessage, true);
+            } else if (state == ConnectionState.DISCONNECTED && !"Disconnected".equals(message)) {
+                String disconnectedMessage = type == TransportType.SIMULATED
+                        ? "SIMULATED link disconnected · no real ESP32" : type.name() + " link disconnected";
+                publishSafetyEvent("BOARD_DISCONNECTED", disconnectedMessage, false);
+            }
+            if (listener != null) listener.onTransportStateChanged(type, state, message, deviceName);
+        }
+
+        @Override public void onDownlink(HikerDownlink message) { acceptDownlink(message); }
+        @Override public void onReplySlotClosed(boolean received) { closeReplySlot(received); }
+    };
 
     public final class LocalBinder extends Binder {
         public LocationTrackingService getService() { return LocationTrackingService.this; }
@@ -71,7 +102,16 @@ public final class LocationTrackingService extends Service {
             int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
             int percent = level >= 0 && scale > 0 ? Math.round(level * 100f / scale) : -1;
-            if (percent >= 0) safetyState.onBatteryPercent(percent);
+            if (Intent.ACTION_BATTERY_LOW.equals(intent.getAction()) && percent < 0) {
+                BatteryManager manager = (BatteryManager) getSystemService(BATTERY_SERVICE);
+                if (manager != null) percent = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            }
+            if (percent >= 0 && percent <= 100) {
+                safetyState.onBatteryPercent(percent);
+                boolean charging = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                Log.d("TrailwatchStatus", "Battery update percent=" + percent + " charging=" + charging);
+                if (listener != null) listener.onBatteryUpdate(percent, charging, System.currentTimeMillis());
+            }
         }
     };
 
@@ -86,10 +126,14 @@ public final class LocationTrackingService extends Service {
                 preferences.getBoolean("flag_link_lost", false),
                 preferences.getBoolean("flag_low_battery", false),
                 preferences.getBoolean("flag_emergency", false),
-                preferences.getBoolean("flag_turn_back_received", false));
+                preferences.getBoolean("flag_turn_back_received", false),
+                preferences.getBoolean("test_mode", true));
         safetyState.setListener(this::publishSafetyEvent);
+        transportManager = TransportManager.getInstance(this);
+        transportManager.addListener(transportObserver);
         createNotificationChannels();
         IntentFilter batteryFilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        batteryFilter.addAction(Intent.ACTION_BATTERY_LOW);
         Intent initialBattery;
         if (Build.VERSION.SDK_INT >= 33) {
             initialBattery = registerReceiver(batteryReceiver, batteryFilter, RECEIVER_NOT_EXPORTED);
@@ -123,7 +167,9 @@ public final class LocationTrackingService extends Service {
         this.listener = listener;
         if (listener == null) return;
         listener.onStatus(active ? "GPS tracking active" : "GPS tracking stopped", active);
-        listener.onSafetyEvent("STATE", safetySummary(), false, safetyState.flags());
+        String savedMessage = getSharedPreferences("hiker", MODE_PRIVATE)
+                .getString("last_event_message", safetySummary());
+        listener.onSafetyEvent("STATE", savedMessage, false, safetyState.flags());
         if (inactivityMonitor != null && inactivityMonitor.isPrompted()) {
             listener.onInactivityPrompt(secondsToPromptExpiry());
         }
@@ -131,37 +177,62 @@ public final class LocationTrackingService extends Service {
 
     public boolean isActive() { return active; }
     public long getRecordCount() { return recordCount; }
-    public boolean isTransportConnected() { return transport != null && transport.isConnected(); }
 
-    /** Injection point for the future approved BLE or USB-OTG adapter. */
+    /** Deletes the local JSONL file and resets the service's displayed counters. */
+    public boolean clearLocalLog() {
+        if (store == null) store = new LocalSampleStore(this);
+        boolean deleted = !store.getFile().exists() || store.getFile().delete();
+        if (deleted) {
+            recordCount = 0;
+            sessionRecordCount = 0;
+        }
+        return deleted;
+    }
+    public boolean isTransportConnected() {
+        return transportManager != null && transportManager.isConnected();
+    }
+    public boolean isTransportSimulated() {
+        return transportManager != null && transportManager.isSimulated();
+    }
+    public FakeEsp32Transport getSimulatedTransport() {
+        return transportManager == null ? null : transportManager.getFakeTransport();
+    }
+    public TransportManager getTransportManager() { return transportManager; }
+
+    /** Installs a transport through the app-scoped manager. */
     public void installTransport(Esp32Transport transport, PhoneLinkDesign design) {
-        if (this.transport != null) this.transport.disconnect();
-        this.transport = transport;
-        if (transport == null) return;
-        transport.connect(design, new Esp32Transport.Listener() {
-            @Override public void onConnected() { publishSafetyEvent("BOARD_CONNECTED", "ESP32 connected", false); }
-            @Override public void onDisconnected() { publishSafetyEvent("BOARD_DISCONNECTED", "ESP32 disconnected", false); }
-            @Override public void onError(String message) { publishSafetyEvent("BOARD_ERROR", message, true); }
-            @Override public void onDownlink(HikerDownlink message) { acceptDownlink(message); }
-            @Override public void onReplySlotClosed(boolean replyReceived) { closeReplySlot(replyReceived); }
-        });
+        if (transportManager == null) transportManager = TransportManager.getInstance(this);
+        if (transport == null) transportManager.disconnect();
+        else transportManager.installExternal(transport, design);
     }
 
     /** Called by the hold-to-send SOS control. Without a board this remains local and is not delivered. */
     public void requestManualSOS() {
         safetyState.requestEmergency("manual_sos");
         persistSafetyFlags();
-        if (isTransportConnected()) transport.sendEmergency(safetyState.flags());
+    }
+
+    /** Clears only the phone-side emergency flag; it does not communicate with or recall a board SOS. */
+    public boolean cancelEmergency() {
+        return safetyState.cancelEmergency();
     }
 
     /** Future adapter reports the end of each reply slot; this class defines no reply-window timing. */
     public void closeReplySlot(boolean replyReceived) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> closeReplySlot(replyReceived));
+            return;
+        }
         safetyState.onReplySlotClosed(replyReceived);
         persistSafetyFlags();
     }
 
     /** Future adapter delivers already-decoded logical messages here. */
     public void acceptDownlink(HikerDownlink message) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> acceptDownlink(message));
+            return;
+        }
         if (message == null || nodeId == null || !nodeId.equals(message.nodeId)) return;
         safetyState.onDownlink(message);
         persistSafetyFlags();
@@ -176,7 +247,15 @@ public final class LocationTrackingService extends Service {
 
     public HikerFlags getCurrentFlags() { return safetyState.flags(); }
 
+    public void setTestMode(boolean enabled) {
+        getSharedPreferences("hiker", MODE_PRIVATE).edit().putBoolean("test_mode", enabled).apply();
+        safetyState.setTestMode(enabled);
+        persistSafetyFlags();
+        if (!enabled && isTransportSimulated()) transportManager.disconnect();
+    }
+
     public void stopTracking() {
+        if (isTransportSimulated()) transportManager.disconnect();
         removeLocationCallbacks();
         mainHandler.removeCallbacks(inactivityTicker);
         active = false;
@@ -226,22 +305,34 @@ public final class LocationTrackingService extends Service {
         @Override public void onLocationChanged(Location location) {
             Integer sats = satellitesUsed >= 0 ? satellitesUsed : null;
             Integer battery = readBatteryPercent();
-            GpsSample sample = new GpsSample(nodeId, location, sats, battery);
+            GpsSample sample = new GpsSample(nodeId, location, sats, battery, safetyState.flags());
             try {
                 store.append(sample);
                 recordCount++;
-                if (transport != null && transport.isConnected()) {
-                    transport.sendGpsObservation(sample, safetyState.flags());
-                }
-                if (listener != null) listener.onSample(sample, recordCount);
-                getSystemService(NotificationManager.class).notify(
-                        TRACKING_NOTIFICATION_ID,
-                        buildTrackingNotification("GPS fix saved · " + recordCount + " local records"));
-                if (inactivityMonitor != null) handleInactivityTransition(
-                        inactivityMonitor.onLocation(location, SystemClock.elapsedRealtime()));
+                sessionRecordCount++;
             } catch (Exception e) {
                 publishSafetyEvent("LOCAL_SAVE_ERROR", "Could not save GPS record", true);
+                return;
             }
+            Esp32Transport activeTransport = transportManager == null ? null : transportManager.getActiveTransport();
+            if (activeTransport != null && activeTransport.isConnected() && activeTransport.supportsPayloadTransfer()) {
+                try {
+                    if (!activeTransport.sendGpsObservation(sample, safetyState.flags())) {
+                        publishSafetyEvent("BOARD_SEND_REJECTED", "ESP32 adapter did not accept the GPS observation", true);
+                    }
+                } catch (RuntimeException e) {
+                    publishSafetyEvent("BOARD_ERROR", "Could not submit GPS observation to the ESP32 adapter", true);
+                }
+            }
+            if (listener != null) {
+                listener.onSample(sample, recordCount);
+                listener.onGpsFix(location, sats, sessionRecordCount);
+            }
+            getSystemService(NotificationManager.class).notify(
+                    TRACKING_NOTIFICATION_ID,
+                    buildTrackingNotification("GPS fix saved · " + recordCount + " local records"));
+            if (inactivityMonitor != null) handleInactivityTransition(
+                    inactivityMonitor.onLocation(location, SystemClock.elapsedRealtime()));
         }
         @Override public void onProviderEnabled(String provider) { reportStatus("GPS provider ready", true); }
         @Override public void onProviderDisabled(String provider) { failTracking("GPS was turned off"); }
@@ -251,6 +342,9 @@ public final class LocationTrackingService extends Service {
     private void handleInactivityTransition(InactivityMonitor.Transition transition) {
         if (transition == InactivityMonitor.Transition.PROMPT) {
             appendEvent("INACTIVITY_PROMPT", "ARE YOU OK? Response needed within 15 seconds", true);
+            AlertFeedback.alert(this, "INACTIVITY_PROMPT");
+            if (listener != null) listener.onSafetyEvent("INACTIVITY_PROMPT",
+                    "ARE YOU OK? Response needed within 15 seconds", true, safetyState.flags());
             if (listener != null) listener.onInactivityPrompt(InactivityMonitor.RESPONSE_TIMEOUT_MS / 1000L);
             showSafetyNotification("ARE YOU OK? Open Trailwatch and answer now · 15 seconds", true);
         } else if (transition == InactivityMonitor.Transition.EMERGENCY) {
@@ -273,13 +367,23 @@ public final class LocationTrackingService extends Service {
         appendEvent(type, message, urgent);
         persistSafetyFlags();
         HikerFlags flags = safetyState.flags();
-        if (listener != null) listener.onSafetyEvent(type, message, urgent, flags);
+        boolean emergencyNotConnected = "SOS_PENDING".equals(type) && !isTransportConnected();
+        boolean emergencyOnSimulated = "SOS_PENDING".equals(type) && isTransportConnected() && isTransportSimulated();
+        String visibleMessage = emergencyNotConnected ? "SOS NOT SENT · no ESP32 connection" : emergencyOnSimulated ? "SOS passed to SIMULATED link · NOT sent to a real board" : message;
+        getSharedPreferences("hiker", MODE_PRIVATE).edit()
+                .putString("last_event_type", type)
+                .putString("last_event_message", visibleMessage)
+                .apply();
+        if (listener != null) listener.onSafetyEvent(type, visibleMessage, urgent, flags);
         if (urgent || "LOW_BATTERY".equals(type)) {
-            AlertFeedback.alert(this, urgent);
-            showSafetyNotification(message, urgent);
+            AlertFeedback.alert(this, type);
+            showSafetyNotification(visibleMessage, urgent);
         }
-        if ("SOS_PENDING".equals(type) && transport != null && transport.isConnected()) {
-            transport.sendEmergency(flags);
+        Esp32Transport activeTransport = transportManager == null ? null : transportManager.getActiveTransport();
+        if ("SOS_PENDING".equals(type) && activeTransport != null && activeTransport.isConnected()
+                && activeTransport.supportsPayloadTransfer()) {
+            try { activeTransport.sendEmergency(flags); }
+            catch (RuntimeException e) { publishSafetyEvent("BOARD_ERROR", "Could not submit emergency flag", true); }
         }
     }
 
@@ -292,6 +396,7 @@ public final class LocationTrackingService extends Service {
             event.put("event_type", type);
             event.put("message", message);
             event.put("urgent", urgent);
+            event.put("source", safetyState.flags().testMode ? "TEST" : "REAL");
             store.appendRecord(event);
         } catch (Exception ignored) { }
     }
@@ -303,6 +408,7 @@ public final class LocationTrackingService extends Service {
                 .putBoolean("flag_low_battery", flags.lowBattery)
                 .putBoolean("flag_emergency", flags.emergency)
                 .putBoolean("flag_turn_back_received", flags.turnBackReceived)
+                .putBoolean("test_mode", flags.testMode)
                 .apply();
     }
 
@@ -315,7 +421,7 @@ public final class LocationTrackingService extends Service {
     }
 
     private long secondsToPromptExpiry() {
-        return InactivityMonitor.RESPONSE_TIMEOUT_MS / 1000L;
+        return inactivityMonitor == null ? 0L : inactivityMonitor.secondsRemaining(SystemClock.elapsedRealtime());
     }
 
     private void reportStatus(String message, boolean running) {
@@ -386,6 +492,7 @@ public final class LocationTrackingService extends Service {
                 .setContentIntent(activityPendingIntent())
                 .setAutoCancel(false)
                 .setCategory(urgent ? Notification.CATEGORY_ALARM : Notification.CATEGORY_STATUS);
+        builder.setSound(null).setVibrate(new long[]{0L});
         getSystemService(NotificationManager.class).notify(SAFETY_NOTIFICATION_ID, builder.build());
     }
 
@@ -394,7 +501,10 @@ public final class LocationTrackingService extends Service {
         if (batteryReceiverRegistered) {
             try { unregisterReceiver(batteryReceiver); } catch (IllegalArgumentException ignored) { }
         }
-        if (transport != null) transport.disconnect();
+        if (transportManager != null) {
+            transportManager.removeListener(transportObserver);
+            transportManager.disconnect();
+        }
         super.onDestroy();
     }
 }
