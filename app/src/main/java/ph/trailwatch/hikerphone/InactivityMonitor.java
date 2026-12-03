@@ -12,6 +12,8 @@ public final class InactivityMonitor {
 
     private final float movementThresholdMeters;
     private final boolean enabled;
+    private final long stillnessTimeoutMillis;
+    private final long responseTimeoutMillis;
     private Location lastAndroidLocation;
     private double lastLatitude;
     private double lastLongitude;
@@ -22,11 +24,21 @@ public final class InactivityMonitor {
     private boolean emergencyRaised;
 
     public InactivityMonitor(float movementThresholdMeters) {
+        this(movementThresholdMeters, STILLNESS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS);
+    }
+
+    public InactivityMonitor(float movementThresholdMeters, long stillnessTimeoutMillis,
+                             long responseTimeoutMillis) {
         if (!Float.isFinite(movementThresholdMeters) || movementThresholdMeters < 0f) {
             throw new IllegalArgumentException("Movement threshold must be a non-negative number of meters");
         }
+        if (stillnessTimeoutMillis <= 0L || responseTimeoutMillis <= 0L) {
+            throw new IllegalArgumentException("Inactivity timeouts must be positive");
+        }
         this.movementThresholdMeters = movementThresholdMeters;
         this.enabled = movementThresholdMeters > 0f;
+        this.stillnessTimeoutMillis = stillnessTimeoutMillis;
+        this.responseTimeoutMillis = responseTimeoutMillis;
     }
 
     /** Blank and zero thresholds disable monitoring; supplied for configuration and plain JVM tests. */
@@ -40,7 +52,7 @@ public final class InactivityMonitor {
     }
 
     public Transition onLocation(Location location, long nowElapsedMs) {
-        if (!enabled || location == null || !location.hasAccuracy()) return Transition.NONE;
+        if (!enabled || !isUsableMovementFix(location)) return Transition.NONE;
         double latitude = location.getLatitude();
         double longitude = location.getLongitude();
         if (!hasLastMovementLocation) {
@@ -52,12 +64,25 @@ public final class InactivityMonitor {
         double distance = lastAndroidLocation == null
                 ? distanceMeters(lastLatitude, lastLongitude, latitude, longitude)
                 : lastAndroidLocation.distanceTo(location);
-        if (distance >= movementThresholdMeters) {
+        double previousAccuracy = lastAndroidLocation != null && lastAndroidLocation.hasAccuracy()
+                ? lastAndroidLocation.getAccuracy() : 0d;
+        double uncertainty = Math.hypot(previousAccuracy, location.getAccuracy());
+        if (distance >= movementThresholdMeters + uncertainty) {
             rememberMovement(latitude, longitude, nowElapsedMs);
             lastAndroidLocation = new Location(location);
             return Transition.MOVED;
         }
         return check(nowElapsedMs);
+    }
+
+    private static boolean isUsableMovementFix(Location location) {
+        if (location == null || !location.hasAccuracy()) return false;
+        float accuracy = location.getAccuracy();
+        if (!Float.isFinite(accuracy) || accuracy < 0f || accuracy > 50f) return false;
+        long ageMillis = System.currentTimeMillis() - location.getTime();
+        if (ageMillis < 0L || ageMillis > 10_000L) return false;
+        return android.os.Build.VERSION.SDK_INT >= 31
+                ? !location.isMock() : !location.isFromMockProvider();
     }
 
     /** Coordinate-based entry point keeps the timer logic testable without Android Location objects. */
@@ -80,12 +105,12 @@ public final class InactivityMonitor {
 
     public Transition check(long nowElapsedMs) {
         if (!enabled || !hasLastMovementLocation || emergencyRaised) return Transition.NONE;
-        if (!prompted && nowElapsedMs - lastMovementElapsedMs >= STILLNESS_TIMEOUT_MS) {
+        if (!prompted && nowElapsedMs - lastMovementElapsedMs >= stillnessTimeoutMillis) {
             prompted = true;
             promptStartedElapsedMs = nowElapsedMs;
             return Transition.PROMPT;
         }
-        if (prompted && nowElapsedMs - promptStartedElapsedMs >= RESPONSE_TIMEOUT_MS) {
+        if (prompted && nowElapsedMs - promptStartedElapsedMs >= responseTimeoutMillis) {
             emergencyRaised = true;
             return Transition.EMERGENCY;
         }
@@ -94,7 +119,7 @@ public final class InactivityMonitor {
 
     public boolean respondOkay(long nowElapsedMs) {
         if (!enabled || !prompted || emergencyRaised) return false;
-        if (nowElapsedMs - promptStartedElapsedMs >= RESPONSE_TIMEOUT_MS) {
+        if (nowElapsedMs - promptStartedElapsedMs >= responseTimeoutMillis) {
             emergencyRaised = true;
             return false;
         }
@@ -124,9 +149,11 @@ public final class InactivityMonitor {
     public boolean isPrompted() { return prompted && !emergencyRaised; }
     public boolean isEmergencyRaised() { return emergencyRaised; }
     public float getMovementThresholdMeters() { return movementThresholdMeters; }
+    public long getStillnessTimeoutMillis() { return stillnessTimeoutMillis; }
+    public long getResponseTimeoutMillis() { return responseTimeoutMillis; }
     public long secondsRemaining(long nowElapsedMs) {
         if (!isPrompted()) return 0L;
-        long remaining = RESPONSE_TIMEOUT_MS - (nowElapsedMs - promptStartedElapsedMs);
+        long remaining = responseTimeoutMillis - (nowElapsedMs - promptStartedElapsedMs);
         return Math.max(0L, (remaining + 999L) / 1000L);
     }
 }

@@ -1,11 +1,38 @@
 # Trailwatch Hiker Phone App — Project Status
 
-**Reviewed:** 2026-11-05  
-**Project:** `D:\Projects for PC\HikerPhoneApp`  
-**Branch:** `codex/ui-redesign` (uncommitted working tree; no commit made)  
-**Scope:** Android hiker phone application only. The UI was inspected on an emulator earlier in this task and the final sources were build-checked. No physical phone, GPS field use, ESP32, LoRa or dashboard integration is claimed.
+**Reviewed:** 2026-12-03  
+**Project:** `D:\Projects for PC\Thesis\HikerPhoneApp`  
+**Branch:** `mydays/ui-redesign` (working tree has uncommitted changes)  
+**Scope:** Current source and debug-build status. The app was not run for this update; no physical-phone, GPS field, Bluetooth, USB, ESP32 firmware, LoRa or dashboard test is claimed.
 
-## UI redesign handoff — 2026-11-05
+## Current implementation update — 2026-12-03
+
+This section is the authoritative status for the current working tree. The November sections below are retained as historical notes and predate the latest transport and GPS changes.
+
+- **GPS capture and position display:** The foreground service requests primary `GPS_PROVIDER` updates every 1,000 ms with a 0 m minimum distance. Raw GPS coordinates remain stored; GPS fixes also pass through `GpsSmoother` for separate filtered fields shown on screen. `GpsSample` includes accuracy, speed, bearing, altitude, provider, quality, stale/mock markers, satellites, battery, and filtered-position fields.
+- **Fused fallback:** When Google Play services is available, the service also requests balanced-power fused updates every 5 seconds. Fused fixes are saved as estimated records with provider `fused`; they do not replace raw GPS coordinates or enter `GpsSmoother`. If no GPS fix has arrived for 20 seconds and a recent fused fix exists, the home screen shows an amber estimated position. It labels the source as fused; Android does not tell this app which underlying signals contributed to a particular result.
+- **Stationary GPS jitter and inactivity settings:** `InactivityMonitor` ignores stale (>10 s), mock, and over-50 m accuracy GPS fixes for movement detection. Movement must exceed the configured threshold plus the compared fixes’ combined accuracy uncertainty. The distance threshold remains operator-set; blank disables the check. Operators can now set minutes before the prompt and seconds to respond, saved as `inactivity_stillness_minutes` and `inactivity_response_seconds` (defaults 30 and 15). Timing settings take effect when tracking starts. Filtering reduces false movement resets; it does not guarantee stationary raw GPS coordinates.
+- **ESP32 connection:** `BluetoothEsp32Transport` uses Classic Bluetooth SPP and `UsbEsp32Transport` uses USB host serial (115200 8N1 by default). `TransportManager` persists the selected type and last Bluetooth address. The UI exposes paired Bluetooth devices, detected supported USB serial devices, and connection state.
+- **Connection verification:** A physical link is reported CONNECTED only after `PING\n` / `PONG\n` succeeds within two seconds. A four-second heartbeat marks the link disconnected after two missed replies and retries with exponential backoff up to 30 seconds. User disconnect stops retries.
+- **Firmware boundary:** The supplied sketch only implements PING/PONG; its other command handler is still TODO. The real transports therefore do not send GPS or SOS payloads (`supportsPayloadTransfer()` is false). “CONNECTED” means the serial/Bluetooth link passed the handshake; it does not mean an SOS or GPS record reached an ESP32 or Base Camp.
+- **USB setup:** The manifest declares USB host as optional and handles device attach; `device_filter.xml` lists CP210x, CH340, FTDI and CDC devices. Bluetooth Classic permissions are present, with Android 12+ runtime requests. The app still has no Internet permission. The serial library and JitPack repository are configured in the Gradle files.
+- **Manufacturer battery settings:** `MainActivity` routes Xiaomi/Redmi/POCO devices (including POCO by brand) to Trailwatch's app-specific settings with a hint to select Battery saver → No restrictions. TECNO devices route to app-specific settings with a HiOS-specific background-activity hint. Other manufacturers retain Android's battery-optimization settings route. This is navigation assistance only; the app cannot inspect these vendor-specific choices through a standard Android API.
+- **Build:** `assembleDebug` completed successfully after the latest battery-settings routing change. Deprecated Android API and Gradle feature warnings remain. The app was not run on the POCO X8 Pro 5G or TECNO Pova 6 Pro 5G; vendor settings navigation and background GPS behavior remain unverified on both phones.
+- **Tests:** JUnit test sources are present from earlier work, but no unit-test result is claimed for this update.
+
+### Current feature status
+
+| Area | Current status | Limit |
+|---|---|---|
+| GPS capture, smoothing, fused fallback and JSONL storage | Implemented; debug build passes | Position quality and fallback need stationary/walking phone tests; fused input signals are not individually exposed |
+| Inactivity movement detection and configurable timing | Implemented; defaults remain 30 minutes / 15 seconds | Requires on-device stationary and walking validation; settings apply on tracking start |
+| Battery-settings guidance for Xiaomi/POCO and TECNO | Implemented in `MainActivity` | Opens app details; user must select vendor battery options manually. Not device-tested. |
+| Bluetooth Classic SPP / USB serial connection | Implemented through PING/PONG handshake | No physical ESP32 verification |
+| GPS/SOS transport payloads | Not implemented | Supplied firmware defines no payload commands |
+| TEST/LIVE and local safety state | Existing functionality retained | LIVE remains local-only; connection does not prove delivery |
+| Dashboard / Base Camp delivery | Not implemented | No app upload or confirmed end-to-end path |
+
+## Historical UI redesign handoff — 2026-11-05 (superseded)
 
 - Current branch: `codex/ui-redesign` (no commit made).
 - The dark forest home screen redesign is in `app/src/main/java/ph/trailwatch/hikerphone/MainActivity.java` with reusable color, dimension, style and drawable resources. Detailed change and verification notes are in `docs/UI_REDESIGN_REPORT.md`.
@@ -14,7 +41,7 @@
 - This is presentation work; no permission, Gradle dependency, preference key or `Esp32Transport` change was made. Pre-existing uncommitted edits already existed in GPS/log model files; see the redesign report for that scope caveat.
 - The detailed status sections below were written before the UI rewrite. Their `MainActivity.java` line references are historical and should be rechecked against the current file; use `docs/UI_REDESIGN_REPORT.md` for current UI evidence.
 
-## Handoff snapshot — 2026-11-05
+## Historical handoff snapshot — 2026-11-05 (superseded)
 
 - `assembleDebug` completed successfully after the home screen redesign. The current APK is at `app/build/outputs/apk/debug/app-debug.apk`.
 - TEST is the default. LIVE is a persistent app preference represented by turning off the existing `test_mode` flag. Selecting LIVE asks for confirmation, hides the simulator and shows a local-only warning (`app/src/main/java/ph/trailwatch/hikerphone/MainActivity.java:156-178,625-637,950-976`).
@@ -30,7 +57,9 @@
 - **NOT IMPLEMENTED** — not found in the project.
 - **BLOCKED (waiting on hardware/firmware/site data)** — needs hardware, firmware specification, or field decisions/data.
 
-## 1. Overview
+## Historical status snapshot — 2026-11-05 (superseded by the current update above)
+
+The following sections preserve the earlier project review. Their implementation claims and line references describe the November snapshot and may not match current source.
 
 **IMPLEMENTED AND TESTED — Android build foundation.** This is a native Android application written in Java, using the Android SDK and Gradle. It has no third-party app library declared in the app module. Gradle uses Android Gradle Plugin 9.5.0, Gradle 9.6.0, compile SDK 37, target SDK 35, and min SDK 26 (`build.gradle:1-3`; `app/build.gradle:1-16`; `gradle/wrapper/gradle-wrapper.properties:1-9`). The debug APK build passed with `33 actionable tasks` and `BUILD SUCCESSFUL`; Gradle reported deprecated-feature warnings, not build errors.
 

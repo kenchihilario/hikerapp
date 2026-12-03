@@ -25,7 +25,24 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.Vibrator;
+import android.os.VibrationEffect;
+import android.widget.Toast;
+
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
+
 import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 public final class LocationTrackingService extends Service {
     public interface Listener {
@@ -47,18 +64,44 @@ public final class LocationTrackingService extends Service {
     private final Binder binder = new LocalBinder();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private LocationManager locationManager;
+    private FusedLocationProviderClient fusedLocationClient;
+    private LocationCallback fusedLocationCallback;
+    private long fusedUpdateGeneration;
     private GnssStatus.Callback gnssCallback;
+    private int satellitesVisible = -1;
     private int satellitesUsed = -1;
+    private Float bestSatelliteCn0DbHz;
     private String nodeId;
     private Listener listener;
     private LocalSampleStore store;
     private HikerSafetyState safetyState;
     private InactivityMonitor inactivityMonitor;
+    private final GpsSmoother gpsSmoother = new GpsSmoother();
     private TransportManager transportManager;
     private boolean active;
     private boolean batteryReceiverRegistered;
+    private Integer currentBatteryPercent;
     private long recordCount;
     private long sessionRecordCount;
+    private long trackingStartedAtMillis;
+    private long trackingStartedElapsedMs;
+    private long lastGpsFixTimeMillis;
+    private long lastGpsFixElapsedMs;
+    private long lastGoodFixElapsedMs;
+    private Float lastGoodFixAccuracyM;
+    private Float latestGpsAccuracyM;
+    private long lastFusedFixElapsedMs;
+    private boolean receivedGpsFix;
+    private String gpsState = "LOST";
+    private long gpsStateStartedElapsedMs;
+    private long gpsLostStartedElapsedMs;
+    private long longestLostGapMs;
+    private long lastGpsNudgeElapsedMs;
+    private boolean sessionSummaryWritten;
+    private final Map<String, Long> gpsStateDurationsMs = new HashMap<>();
+    private boolean checkpointCapturing;
+    private long checkpointCaptureStartedElapsedMs;
+    private final List<double[]> checkpointFixes = new ArrayList<>();
 
     private final TransportManager.Listener transportObserver = new TransportManager.Listener() {
         @Override public void onTransportStateChanged(TransportType type, ConnectionState state,
@@ -96,6 +139,16 @@ public final class LocationTrackingService extends Service {
         }
     };
 
+    private final Runnable gpsDiagnosticsTicker = new Runnable() {
+        @Override public void run() {
+            if (!active) return;
+            long now = SystemClock.elapsedRealtime();
+            updateGpsState(now);
+            maybeNudgeForLongGpsLoss(now);
+            mainHandler.postDelayed(this, 1000L);
+        }
+    };
+
     private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
         @Override public void onReceive(android.content.Context context, Intent intent) {
             if (intent == null) return;
@@ -107,6 +160,7 @@ public final class LocationTrackingService extends Service {
                 if (manager != null) percent = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
             }
             if (percent >= 0 && percent <= 100) {
+                currentBatteryPercent = percent;
                 safetyState.onBatteryPercent(percent);
                 boolean charging = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
                 Log.d("TrailwatchStatus", "Battery update percent=" + percent + " charging=" + charging);
@@ -177,6 +231,74 @@ public final class LocationTrackingService extends Service {
 
     public boolean isActive() { return active; }
     public long getRecordCount() { return recordCount; }
+    public long getTrackingStartedAtMillis() { return trackingStartedAtMillis; }
+    public long getLastGpsFixTimeMillis() { return lastGpsFixTimeMillis; }
+    public String getGpsState() { updateGpsState(SystemClock.elapsedRealtime()); return gpsState; }
+    public long getGpsLostAgeSeconds() {
+        if (lastGpsFixElapsedMs == 0L) return Math.max(0L, (SystemClock.elapsedRealtime() - trackingStartedElapsedMs) / 1000L);
+        return Math.max(0L, (SystemClock.elapsedRealtime() - lastGpsFixElapsedMs) / 1000L);
+    }
+    public Long getLastGoodFixAgeSeconds() {
+        return lastGoodFixElapsedMs == 0L ? null
+                : Math.max(0L, (SystemClock.elapsedRealtime() - lastGoodFixElapsedMs) / 1000L);
+    }
+    public Float getLastGoodFixAccuracyM() { return lastGoodFixAccuracyM; }
+    public Float getLastGpsAccuracyM() { return latestGpsAccuracyM; }
+    public int getSatellitesVisible() { return satellitesVisible; }
+    public int getSatellitesUsed() { return satellitesUsed; }
+    public Float getBestSatelliteCn0DbHz() { return bestSatelliteCn0DbHz; }
+    public boolean isNoFixAfter60Seconds() {
+        return active && !receivedGpsFix
+                && SystemClock.elapsedRealtime() - trackingStartedElapsedMs >= 60_000L;
+    }
+
+    public boolean beginCheckpointCapture() {
+        if (!active || checkpointCapturing) return false;
+        checkpointCapturing = true;
+        checkpointCaptureStartedElapsedMs = SystemClock.elapsedRealtime();
+        checkpointFixes.clear();
+        return true;
+    }
+
+    public String finishCheckpointCapture() {
+        if (!checkpointCapturing) return "Checkpoint capture was not active";
+        long heldMs = SystemClock.elapsedRealtime() - checkpointCaptureStartedElapsedMs;
+        checkpointCapturing = false;
+        if (heldMs < 30_000L) {
+            checkpointFixes.clear();
+            return "Hold still for the full 30 seconds";
+        }
+        if (checkpointFixes.size() < 5) {
+            checkpointFixes.clear();
+            return "Checkpoint not saved · fewer than 5 valid fixes";
+        }
+        double meanLat = 0d;
+        double meanLng = 0d;
+        for (double[] fix : checkpointFixes) { meanLat += fix[0]; meanLng += fix[1]; }
+        meanLat /= checkpointFixes.size();
+        meanLng /= checkpointFixes.size();
+        float spread = 0f;
+        for (double[] fix : checkpointFixes) {
+            spread = Math.max(spread, distanceMeters(meanLat, meanLng, fix[0], fix[1]));
+        }
+        try {
+            JSONObject checkpoint = new JSONObject();
+            checkpoint.put("record_type", "checkpoint");
+            checkpoint.put("captured_at_utc", java.time.Instant.now().toString());
+            checkpoint.put("latitude", meanLat);
+            checkpoint.put("longitude", meanLng);
+            checkpoint.put("fixes_used", checkpointFixes.size());
+            checkpoint.put("spread_m", spread);
+            appendTrackedRecord(checkpoint);
+        } catch (Exception error) {
+            Log.e("LocationTrackingService", "Could not save checkpoint", error);
+            checkpointFixes.clear();
+            return "Checkpoint could not be saved";
+        }
+        int count = checkpointFixes.size();
+        checkpointFixes.clear();
+        return "Checkpoint saved · " + count + " fixes";
+    }
 
     /** Deletes the local JSONL file and resets the service's displayed counters. */
     public boolean clearLocalLog() {
@@ -256,8 +378,12 @@ public final class LocationTrackingService extends Service {
 
     public void stopTracking() {
         if (isTransportSimulated()) transportManager.disconnect();
+        writeSessionSummary(SystemClock.elapsedRealtime());
         removeLocationCallbacks();
         mainHandler.removeCallbacks(inactivityTicker);
+        mainHandler.removeCallbacks(gpsDiagnosticsTicker);
+        checkpointCapturing = false;
+        checkpointFixes.clear();
         active = false;
         getSharedPreferences("hiker", MODE_PRIVATE).edit().putBoolean("tracking_active", false).apply();
         if (listener != null) listener.onStatus("GPS tracking stopped", false);
@@ -276,20 +402,41 @@ public final class LocationTrackingService extends Service {
         }
         SharedPreferences preferences = getSharedPreferences("hiker", MODE_PRIVATE);
         float threshold = preferences.getFloat("movement_threshold_meters", 0f);
-        inactivityMonitor = threshold > 0f ? new InactivityMonitor(threshold) : null;
+        int stillnessMinutes = Math.max(1, preferences.getInt("inactivity_stillness_minutes", 30));
+        int responseSeconds = Math.max(1, preferences.getInt("inactivity_response_seconds", 15));
+        inactivityMonitor = threshold > 0f
+                ? new InactivityMonitor(threshold, stillnessMinutes * 60_000L, responseSeconds * 1000L)
+                : null;
+        gpsSmoother.reset();
+        resetSessionDiagnostics();
         try {
             if (Build.VERSION.SDK_INT >= 24) {
                 gnssCallback = new GnssStatus.Callback() {
                     @Override public void onSatelliteStatusChanged(GnssStatus status) {
+                        int visible = status.getSatelliteCount();
                         int used = 0;
-                        for (int i = 0; i < status.getSatelliteCount(); i++) if (status.usedInFix(i)) used++;
+                        float bestCn0 = -1f;
+                        for (int i = 0; i < visible; i++) {
+                            if (status.usedInFix(i)) used++;
+                            float cn0 = status.getCn0DbHz(i);
+                            if (Float.isFinite(cn0) && cn0 > bestCn0) bestCn0 = cn0;
+                        }
+                        satellitesVisible = visible;
                         satellitesUsed = used;
+                        bestSatelliteCn0DbHz = bestCn0 >= 0f ? bestCn0 : null;
                     }
                 };
                 locationManager.registerGnssStatusCallback(gnssCallback, new Handler(Looper.getMainLooper()));
             }
             locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locationListener, Looper.getMainLooper());
+            trackingStartedAtMillis = System.currentTimeMillis();
+            lastGpsFixTimeMillis = 0L;
             active = true;
+            trackingStartedElapsedMs = SystemClock.elapsedRealtime();
+            initializeSessionState(trackingStartedElapsedMs);
+            writeSessionHeader(preferences, stillnessMinutes, responseSeconds, threshold);
+            startFusedLocationUpdates();
+            mainHandler.postDelayed(gpsDiagnosticsTicker, 1000L);
             preferences.edit().putBoolean("tracking_active", true).putString("node_id", nodeId).apply();
             if (inactivityMonitor != null) mainHandler.postDelayed(inactivityTicker, 1000L);
             String status = inactivityMonitor == null
@@ -301,11 +448,249 @@ public final class LocationTrackingService extends Service {
         }
     }
 
+    private void resetSessionDiagnostics() {
+        gpsStateDurationsMs.clear();
+        sessionSummaryWritten = false;
+        sessionRecordCount = 0L;
+        trackingStartedAtMillis = 0L;
+        trackingStartedElapsedMs = 0L;
+        lastGpsFixTimeMillis = 0L;
+        checkpointCapturing = false;
+        checkpointFixes.clear();
+        receivedGpsFix = false;
+        lastGpsFixElapsedMs = 0L;
+        lastGoodFixElapsedMs = 0L;
+        lastGoodFixAccuracyM = null;
+        latestGpsAccuracyM = null;
+        lastFusedFixElapsedMs = 0L;
+        satellitesVisible = -1;
+        satellitesUsed = -1;
+        bestSatelliteCn0DbHz = null;
+        longestLostGapMs = 0L;
+        lastGpsNudgeElapsedMs = 0L;
+    }
+
+    private void initializeSessionState(long nowElapsedMs) {
+        gpsStateDurationsMs.put("GOOD", 0L);
+        gpsStateDurationsMs.put("WEAK", 0L);
+        gpsStateDurationsMs.put("LOST", 0L);
+        gpsStateDurationsMs.put("ESTIMATED", 0L);
+        gpsStateDurationsMs.put("WAITING", 0L);
+        gpsState = "WAITING";
+        gpsStateStartedElapsedMs = nowElapsedMs;
+        gpsLostStartedElapsedMs = 0L;
+    }
+
+    private void writeSessionHeader(SharedPreferences preferences, int stillnessMinutes,
+                                    int responseSeconds, float distanceThreshold) {
+        try {
+            JSONObject header = new JSONObject();
+            header.put("record_type", "session_header");
+            header.put("phone_model", Build.MANUFACTURER + " " + Build.MODEL);
+            header.put("android_version", Build.VERSION.RELEASE);
+            String appVersion = "unknown";
+            try {
+                android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+                if (info.versionName != null) appVersion = info.versionName;
+            } catch (PackageManager.NameNotFoundException ignored) { }
+            header.put("app_version", appVersion);
+            header.put("inactivity_stillness_minutes", stillnessMinutes);
+            header.put("inactivity_response_seconds", responseSeconds);
+            header.put("inactivity_distance_threshold_m", distanceThreshold > 0f
+                    ? distanceThreshold : JSONObject.NULL);
+            boolean testMode = preferences.getBoolean("test_mode", true);
+            header.put("test_mode", testMode);
+            header.put("mode", testMode ? "TEST" : "LIVE");
+            appendTrackedRecord(header);
+        } catch (Exception error) {
+            Log.e("LocationTrackingService", "Could not save session header", error);
+        }
+    }
+
+    private void updateGpsState(long nowElapsedMs) {
+        if (!active || trackingStartedElapsedMs == 0L) return;
+        boolean hasReachedLossTimeout = lastGpsFixElapsedMs == 0L
+                ? nowElapsedMs - trackingStartedElapsedMs >= 20_000L
+                : nowElapsedMs - lastGpsFixElapsedMs >= 20_000L;
+        boolean fusedFresh = lastFusedFixElapsedMs > 0L
+                && nowElapsedMs - lastFusedFixElapsedMs >= 0L
+                && nowElapsedMs - lastFusedFixElapsedMs <= 15_000L;
+        String next;
+        if (!receivedGpsFix && !hasReachedLossTimeout) next = "WAITING";
+        else if (hasReachedLossTimeout) next = fusedFresh ? "ESTIMATED" : "LOST";
+        else next = latestGpsAccuracyM != null && latestGpsAccuracyM <= 25f ? "GOOD" : "WEAK";
+        if (!next.equals(gpsState)) {
+            if ("LOST".equals(gpsState) && gpsLostStartedElapsedMs != 0L) {
+                longestLostGapMs = Math.max(longestLostGapMs, nowElapsedMs - gpsLostStartedElapsedMs);
+            }
+            gpsStateDurationsMs.put(gpsState, gpsStateDurationsMs.getOrDefault(gpsState, 0L)
+                    + Math.max(0L, nowElapsedMs - gpsStateStartedElapsedMs));
+            gpsState = next;
+            gpsStateStartedElapsedMs = nowElapsedMs;
+            gpsLostStartedElapsedMs = "LOST".equals(next) ? nowElapsedMs : 0L;
+            if ("LOST".equals(next)) writeGpsStateRecord(next);
+        }
+    }
+
+    private static boolean isGoodGpsFix(Location location) {
+        if (location == null || !location.hasAccuracy() || !Float.isFinite(location.getAccuracy())
+                || location.getAccuracy() > 25f) return false;
+        long age = System.currentTimeMillis() - location.getTime();
+        boolean mock = Build.VERSION.SDK_INT >= 31 ? location.isMock() : location.isFromMockProvider();
+        return age >= 0L && age <= 10_000L && !mock;
+    }
+
+    private String gpsStateForFix(Location location) {
+        return isGoodGpsFix(location) ? "GOOD" : "WEAK";
+    }
+
+    private void writeGpsStateRecord(String state) {
+        try {
+            JSONObject record = new JSONObject();
+            record.put("record_type", "gps_state_change");
+            record.put("captured_at_utc", java.time.Instant.now().toString());
+            record.put("gps_state", state);
+            record.put("last_good_fix_age_s", getLastGoodFixAgeSeconds() == null
+                    ? JSONObject.NULL : getLastGoodFixAgeSeconds());
+            appendTrackedRecord(record);
+        } catch (Exception error) {
+            Log.e("LocationTrackingService", "Could not save GPS state change", error);
+        }
+    }
+
+    private void maybeNudgeForLongGpsLoss(long nowElapsedMs) {
+        if (!"LOST".equals(gpsState) || gpsLostStartedElapsedMs == 0L
+                || nowElapsedMs - gpsLostStartedElapsedMs < 180_000L
+                || (lastGpsNudgeElapsedMs != 0L && nowElapsedMs - lastGpsNudgeElapsedMs < 300_000L)) return;
+        lastGpsNudgeElapsedMs = nowElapsedMs;
+        Toast.makeText(getApplicationContext(), "GPS lost, move to open sky", Toast.LENGTH_LONG).show();
+        Vibrator vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        if (vibrator != null && vibrator.hasVibrator()) {
+            if (Build.VERSION.SDK_INT >= 26) vibrator.vibrate(VibrationEffect.createOneShot(100L, VibrationEffect.DEFAULT_AMPLITUDE));
+            else vibrator.vibrate(100L);
+        }
+    }
+
+    private static float distanceMeters(double lat1, double lng1, double lat2, double lng2) {
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLng = Math.toRadians(lng2 - lng1);
+        double sinLat = Math.sin(dLat / 2.0);
+        double sinLng = Math.sin(dLng / 2.0);
+        double a = sinLat * sinLat
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * sinLng * sinLng;
+        return (float) (6_371_008.8 * 2.0 * Math.asin(Math.sqrt(Math.min(1.0, a))));
+    }
+
+    private void appendTrackedRecord(JSONObject record) throws Exception {
+        store.appendRecord(record);
+        recordCount++;
+        sessionRecordCount++;
+    }
+
+    private void writeSessionSummary(long nowElapsedMs) {
+        if (sessionSummaryWritten || trackingStartedElapsedMs == 0L) return;
+        sessionSummaryWritten = true;
+        updateGpsState(nowElapsedMs);
+        long totalMs = Math.max(1L, nowElapsedMs - trackingStartedElapsedMs);
+        Map<String, Long> durations = new HashMap<>(gpsStateDurationsMs);
+        durations.put(gpsState, durations.getOrDefault(gpsState, 0L)
+                + Math.max(0L, nowElapsedMs - gpsStateStartedElapsedMs));
+        if (gpsLostStartedElapsedMs != 0L) {
+            longestLostGapMs = Math.max(longestLostGapMs, nowElapsedMs - gpsLostStartedElapsedMs);
+        }
+        try {
+            JSONObject summary = new JSONObject();
+            summary.put("record_type", "session_summary");
+            summary.put("good_percent", durations.getOrDefault("GOOD", 0L) * 100.0 / totalMs);
+            summary.put("weak_percent", durations.getOrDefault("WEAK", 0L) * 100.0 / totalMs);
+            summary.put("lost_percent", durations.getOrDefault("LOST", 0L) * 100.0 / totalMs);
+            summary.put("estimated_percent", durations.getOrDefault("ESTIMATED", 0L) * 100.0 / totalMs);
+            summary.put("waiting_percent", durations.getOrDefault("WAITING", 0L) * 100.0 / totalMs);
+            summary.put("longest_lost_gap_s", longestLostGapMs / 1000.0);
+            summary.put("total_tracked_time_s", totalMs / 1000.0);
+            appendTrackedRecord(summary);
+        } catch (Exception error) {
+            Log.e("LocationTrackingService", "Could not save session summary", error);
+            sessionSummaryWritten = false;
+        }
+    }
+
+    private void startFusedLocationUpdates() {
+        try {
+            if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
+                    != ConnectionResult.SUCCESS) return;
+
+            fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
+            final long generation = ++fusedUpdateGeneration;
+            final LocationCallback callback = new LocationCallback() {
+                @Override public void onLocationResult(LocationResult result) {
+                    if (!active || generation != fusedUpdateGeneration || result == null) return;
+                    for (Location location : result.getLocations()) saveEstimatedLocation(location);
+                }
+            };
+            fusedLocationCallback = callback;
+            LocationRequest request = new LocationRequest.Builder(
+                    Priority.PRIORITY_BALANCED_POWER_ACCURACY, 5_000L)
+                    .setMinUpdateIntervalMillis(5_000L)
+                    .build();
+            fusedLocationClient.requestLocationUpdates(request, callback, mainHandler.getLooper())
+                    .addOnSuccessListener(unused -> {
+                        if (!active || generation != fusedUpdateGeneration) {
+                            fusedLocationClient.removeLocationUpdates(callback);
+                        }
+                    })
+                    .addOnFailureListener(error ->
+                            Log.w("LocationTrackingService", "Fused updates unavailable", error));
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException ignored) {
+            // GPS_PROVIDER remains active if fused updates cannot be registered.
+        }
+    }
+
+    private void saveEstimatedLocation(Location location) {
+        if (location == null || !active) return;
+        lastFusedFixElapsedMs = SystemClock.elapsedRealtime();
+        updateGpsState(lastFusedFixElapsedMs);
+        GpsSample sample = GpsSample.fromEstimatedLocation(
+                nodeId, location, currentBatteryPercent, safetyState.flags(),
+                getLastGoodFixAgeSeconds(), satellitesVisible >= 0 ? satellitesVisible : null);
+        try {
+            store.append(sample);
+            recordCount++;
+            sessionRecordCount++;
+        } catch (Exception e) {
+            publishSafetyEvent("LOCAL_SAVE_ERROR", "Could not save estimated location record", true);
+            return;
+        }
+        if (listener != null) listener.onSample(sample, recordCount);
+        getSystemService(NotificationManager.class).notify(
+                TRACKING_NOTIFICATION_ID,
+                buildTrackingNotification("Estimated location saved · " + recordCount + " local records"));
+    }
+
     private final LocationListener locationListener = new LocationListener() {
         @Override public void onLocationChanged(Location location) {
+            long nowElapsed = SystemClock.elapsedRealtime();
+            lastGpsFixTimeMillis = System.currentTimeMillis();
+            lastGpsFixElapsedMs = nowElapsed;
+            receivedGpsFix = true;
+            latestGpsAccuracyM = location.hasAccuracy() ? location.getAccuracy() : null;
+            if (isGoodGpsFix(location)) {
+                lastGoodFixElapsedMs = nowElapsed;
+                lastGoodFixAccuracyM = location.getAccuracy();
+            }
+            updateGpsState(nowElapsed);
             Integer sats = satellitesUsed >= 0 ? satellitesUsed : null;
+            Integer visible = satellitesVisible >= 0 ? satellitesVisible : null;
             Integer battery = readBatteryPercent();
-            GpsSample sample = new GpsSample(nodeId, location, sats, battery, safetyState.flags());
+            GpsSmoother.Result filteredPosition = gpsSmoother.filter(location);
+            GpsSample sample = new GpsSample(nodeId, location, sats, battery, safetyState.flags(),
+                    filteredPosition, gpsStateForFix(location), getLastGoodFixAgeSeconds(), visible);
+            if (checkpointCapturing && location.hasAccuracy()
+                    && Float.isFinite(location.getAccuracy()) && location.getAccuracy() >= 0f
+                    && location.getAccuracy() <= 10f && sats != null && sats >= 5) {
+                checkpointFixes.add(new double[]{location.getLatitude(), location.getLongitude()});
+            }
             try {
                 store.append(sample);
                 recordCount++;
@@ -331,8 +716,9 @@ public final class LocationTrackingService extends Service {
             getSystemService(NotificationManager.class).notify(
                     TRACKING_NOTIFICATION_ID,
                     buildTrackingNotification("GPS fix saved · " + recordCount + " local records"));
-            if (inactivityMonitor != null) handleInactivityTransition(
-                    inactivityMonitor.onLocation(location, SystemClock.elapsedRealtime()));
+            if (inactivityMonitor != null && (filteredPosition == null || !filteredPosition.held)) {
+                handleInactivityTransition(inactivityMonitor.onLocation(location, SystemClock.elapsedRealtime()));
+            }
         }
         @Override public void onProviderEnabled(String provider) { reportStatus("GPS provider ready", true); }
         @Override public void onProviderDisabled(String provider) { failTracking("GPS was turned off"); }
@@ -341,12 +727,15 @@ public final class LocationTrackingService extends Service {
 
     private void handleInactivityTransition(InactivityMonitor.Transition transition) {
         if (transition == InactivityMonitor.Transition.PROMPT) {
-            appendEvent("INACTIVITY_PROMPT", "ARE YOU OK? Response needed within 15 seconds", true);
+            long responseSeconds = inactivityMonitor == null ? 15L
+                    : inactivityMonitor.getResponseTimeoutMillis() / 1000L;
+            String promptMessage = "ARE YOU OK? Response needed within " + responseSeconds + " seconds";
+            appendEvent("INACTIVITY_PROMPT", promptMessage, true);
             AlertFeedback.alert(this, "INACTIVITY_PROMPT");
             if (listener != null) listener.onSafetyEvent("INACTIVITY_PROMPT",
-                    "ARE YOU OK? Response needed within 15 seconds", true, safetyState.flags());
-            if (listener != null) listener.onInactivityPrompt(InactivityMonitor.RESPONSE_TIMEOUT_MS / 1000L);
-            showSafetyNotification("ARE YOU OK? Open Trailwatch and answer now · 15 seconds", true);
+                    promptMessage, true, safetyState.flags());
+            if (listener != null) listener.onInactivityPrompt(responseSeconds);
+            showSafetyNotification("ARE YOU OK? Open Trailwatch and answer now · " + responseSeconds + " seconds", true);
         } else if (transition == InactivityMonitor.Transition.EMERGENCY) {
             safetyState.requestEmergency("inactivity timeout");
             persistSafetyFlags();
@@ -358,6 +747,7 @@ public final class LocationTrackingService extends Service {
         if (battery == null || Build.VERSION.SDK_INT < 21) return null;
         int level = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
         if (level < 0 || level > 100) return null;
+        currentBatteryPercent = level;
         safetyState.onBatteryPercent(level);
         persistSafetyFlags();
         return level;
@@ -429,8 +819,12 @@ public final class LocationTrackingService extends Service {
     }
 
     private void failTracking(String message) {
+        writeSessionSummary(SystemClock.elapsedRealtime());
         removeLocationCallbacks();
         mainHandler.removeCallbacks(inactivityTicker);
+        mainHandler.removeCallbacks(gpsDiagnosticsTicker);
+        checkpointCapturing = false;
+        checkpointFixes.clear();
         active = false;
         getSharedPreferences("hiker", MODE_PRIVATE).edit().putBoolean("tracking_active", false).apply();
         if (listener != null) listener.onStatus(message, false);
@@ -445,6 +839,12 @@ public final class LocationTrackingService extends Service {
                 try { locationManager.unregisterGnssStatusCallback(gnssCallback); } catch (RuntimeException ignored) { }
                 gnssCallback = null;
             }
+        }
+        fusedUpdateGeneration++;
+        LocationCallback callback = fusedLocationCallback;
+        fusedLocationCallback = null;
+        if (fusedLocationClient != null && callback != null) {
+            fusedLocationClient.removeLocationUpdates(callback);
         }
     }
 
