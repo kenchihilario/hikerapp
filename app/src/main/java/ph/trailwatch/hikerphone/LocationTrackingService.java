@@ -770,10 +770,17 @@ public final class LocationTrackingService extends Service {
             showSafetyNotification(visibleMessage, urgent);
         }
         Esp32Transport activeTransport = transportManager == null ? null : transportManager.getActiveTransport();
-        if ("SOS_PENDING".equals(type) && activeTransport != null && activeTransport.isConnected()
-                && activeTransport.supportsPayloadTransfer()) {
-            try { activeTransport.sendEmergency(flags); }
-            catch (RuntimeException e) { publishSafetyEvent("BOARD_ERROR", "Could not submit emergency flag", true); }
+        if ("SOS_PENDING".equals(type) && activeTransport != null && activeTransport.isConnected()) {
+            try {
+                boolean accepted = activeTransport.supportsPayloadTransfer()
+                        && activeTransport.sendEmergency(flags);
+                if (!accepted) {
+                    publishSafetyEvent("BOARD_SEND_REJECTED",
+                            "SOS not sent / not supported by this device link", true);
+                }
+            } catch (RuntimeException e) {
+                publishSafetyEvent("BOARD_ERROR", "Could not submit emergency flag", true);
+            }
         }
     }
 

@@ -70,6 +70,10 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         return false;
     }
 
+    /**
+     * Returns false because this transport has no approved SOS payload protocol.
+     * The SOS is not sent; callers must surface that status rather than hide it as an error.
+     */
     @Override public final boolean sendEmergency(HikerFlags flags) {
         return false;
     }
