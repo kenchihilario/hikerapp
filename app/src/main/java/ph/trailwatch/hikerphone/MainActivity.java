@@ -60,6 +60,10 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private static final int BLUETOOTH_PERMISSION_REQUEST = 12;
     private static final int BLUETOOTH_ENABLE_REQUEST = 13;
     private static final int DEFAULT_USB_BAUD_RATE = 115200;
+    private static final String ESP32_BLUETOOTH_NAME = "ESP32_Tracker";
+    private static final String TRAILHIKE_BLUETOOTH_NAME = "TrailHike";
+    private static final String ESP32_PAIRING_NAMES_HINT =
+            "\"" + TRAILHIKE_BLUETOOTH_NAME + "\" (or \"" + ESP32_BLUETOOTH_NAME + "\")";
     private int BG;
     private int TEXT;
     private int MUTED;
@@ -1800,13 +1804,15 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             if (selected < 0 && !pairedBluetoothDevices.isEmpty()) {
                 selected = 0;
                 for (int i = 0; i < pairedBluetoothDevices.size(); i++) {
-                    if ("ESP32_Tracker".equals(safeBluetoothName(pairedBluetoothDevices.get(i)))) {
+                    if (isSupportedEsp32BluetoothName(safeBluetoothName(pairedBluetoothDevices.get(i)))) {
                         selected = i;
                         break;
                     }
                 }
             }
-            if (pairedBluetoothDevices.isEmpty()) transportDeviceLabels.add("No paired devices · pair ESP32_Tracker");
+            if (pairedBluetoothDevices.isEmpty()) {
+                transportDeviceLabels.add("No paired devices · pair " + ESP32_PAIRING_NAMES_HINT);
+            }
         } else if (type == TransportType.USB) {
             supportedUsbDevices.addAll(transportManager.getSupportedUsbDevices());
             for (int i = 0; i < supportedUsbDevices.size(); i++) {
@@ -1874,7 +1880,8 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 && (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
                 || checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED)) {
             new AlertDialog.Builder(this).setTitle("Bluetooth permission")
-                    .setMessage("Bluetooth permissions let Trailwatch list paired devices and connect to ESP32_Tracker. The app uses Classic Bluetooth SPP.")
+                    .setMessage("Bluetooth permissions let Trailwatch list paired devices and connect to "
+                            + ESP32_PAIRING_NAMES_HINT + ". The app uses Classic Bluetooth SPP.")
                     .setNegativeButton("Not now", null)
                     .setPositiveButton("Continue", (dialog, which) -> requestPermissions(new String[]{
                             Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN
@@ -1888,7 +1895,8 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private void connectSelectedBluetooth() {
         if (selectedDeviceIndex < 0) selectedDeviceIndex = deviceSpinner.getSelectedItemPosition();
         if (selectedDeviceIndex < 0 || selectedDeviceIndex >= pairedBluetoothDevices.size()) {
-            transportManager.reportError(TransportType.BLUETOOTH, "No paired device selected. Pair ESP32_Tracker in Bluetooth settings.");
+            transportManager.reportError(TransportType.BLUETOOTH,
+                    "No paired device selected. Pair " + ESP32_PAIRING_NAMES_HINT + " in Bluetooth settings.");
             return;
         }
         BluetoothDevice device = pairedBluetoothDevices.get(selectedDeviceIndex);
@@ -1922,6 +1930,11 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                     .setPositiveButton("Retry", (dialog, which) -> requestBluetoothPermissionOrConnect())
                     .show();
         }
+    }
+
+    private boolean isSupportedEsp32BluetoothName(String name) {
+        return ESP32_BLUETOOTH_NAME.equalsIgnoreCase(name)
+                || TRAILHIKE_BLUETOOTH_NAME.equalsIgnoreCase(name);
     }
 
     private String safeBluetoothName(BluetoothDevice device) {
