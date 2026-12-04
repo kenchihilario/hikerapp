@@ -349,7 +349,7 @@ public final class LocationTrackingService extends Service {
         persistSafetyFlags();
     }
 
-    /** Future adapter delivers already-decoded logical messages here. */
+    /** Delivers an already-decoded logical message from the active transport. */
     public void acceptDownlink(HikerDownlink message) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post(() -> acceptDownlink(message));
@@ -358,6 +358,32 @@ public final class LocationTrackingService extends Service {
         if (message == null || nodeId == null || !nodeId.equals(message.nodeId)) return;
         safetyState.onDownlink(message);
         persistSafetyFlags();
+        if (message.type == HikerDownlink.Type.ACKNOWLEDGEMENT) {
+            String acknowledgement = isTransportSimulated()
+                    ? "SIMULATED · reply received"
+                    : "Base acknowledged your last update";
+            publishSafetyEvent("BASE_ACKNOWLEDGEMENT", acknowledgement, false);
+        }
+    }
+
+    private String downlinkDisplayMessage(String type, String message) {
+        boolean simulated = isTransportSimulated();
+        if ("SOS_RECEIVED".equals(type)) {
+            String timeReceived = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            return simulated ? "SIMULATED · SOS received · " + timeReceived
+                    : "Base acknowledged your SOS · received " + timeReceived;
+        }
+        if ("OFF_TRAIL".equals(type)) {
+            return simulated ? "SIMULATED · off-trail alert" : "Base alert: off-trail";
+        }
+        if (simulated && "STORM_TURN_BACK".equals(type)) {
+            return "SIMULATED · " + message;
+        }
+        if (simulated && "LINK_RESTORED".equals(type)) {
+            return "SIMULATED · reply received · link restored";
+        }
+        return message;
     }
 
     public boolean respondToInactivityPrompt() {
@@ -754,12 +780,13 @@ public final class LocationTrackingService extends Service {
     }
 
     private void publishSafetyEvent(String type, String message, boolean urgent) {
-        appendEvent(type, message, urgent);
+        String eventMessage = downlinkDisplayMessage(type, message);
+        appendEvent(type, eventMessage, urgent);
         persistSafetyFlags();
         HikerFlags flags = safetyState.flags();
         boolean emergencyNotConnected = "SOS_PENDING".equals(type) && !isTransportConnected();
         boolean emergencyOnSimulated = "SOS_PENDING".equals(type) && isTransportConnected() && isTransportSimulated();
-        String visibleMessage = emergencyNotConnected ? "SOS NOT SENT · no ESP32 connection" : emergencyOnSimulated ? "SOS passed to SIMULATED link · NOT sent to a real board" : message;
+        String visibleMessage = emergencyNotConnected ? "SOS NOT SENT · no ESP32 connection" : emergencyOnSimulated ? "SOS passed to SIMULATED link · NOT sent to a real board" : eventMessage;
         getSharedPreferences("hiker", MODE_PRIVATE).edit()
                 .putString("last_event_type", type)
                 .putString("last_event_message", visibleMessage)
