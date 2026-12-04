@@ -45,6 +45,9 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     private volatile Thread readerThread;
     private ScheduledFuture<?> heartbeatTask;
     private ScheduledFuture<?> reconnectTask;
+    private static final long MAX_EMERGENCY_OBSERVATION_AGE_MS = 30_000L;
+    private volatile GpsSample lastValidObservation;
+    private volatile long lastValidObservationTimeMs;
 
     protected AbstractLineEsp32Transport() { }
 
@@ -64,18 +67,42 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     @Override public final boolean isConnected() { return state == ConnectionState.CONNECTED; }
 
-    @Override public boolean supportsPayloadTransfer() { return false; }
+    @Override public boolean supportsPayloadTransfer() { return true; }
 
     @Override public final boolean sendGpsObservation(GpsSample sample, HikerFlags flags) {
-        return false;
+        if (!isConnected() || sample == null) return false;
+        String line = buildGpsLine(sample, flags);
+        if (line == null) return false;
+        lastValidObservationTimeMs = System.currentTimeMillis();
+        lastValidObservation = sample;
+        return writePayloadLine(line);
     }
 
-    /**
-     * Returns false because this transport has no approved SOS payload protocol.
-     * The SOS is not sent; callers must surface that status rather than hide it as an error.
-     */
+    /** Writes the latest valid GPS position with the emergency flag supplied by the service. */
     @Override public final boolean sendEmergency(HikerFlags flags) {
-        return false;
+        GpsSample sample = lastValidObservation;
+        long observationAgeMs = System.currentTimeMillis() - lastValidObservationTimeMs;
+        if (!isConnected() || sample == null || observationAgeMs < 0
+                || observationAgeMs > MAX_EMERGENCY_OBSERVATION_AGE_MS) return false;
+        String line = buildGpsLine(sample, flags);
+        return line != null && writePayloadLine(line);
+    }
+
+    private static String buildGpsLine(GpsSample sample, HikerFlags flags) {
+        return Esp32LineProtocol.buildGpsLine(sample.nodeId, sample.latitude, sample.longitude,
+                sample.accuracyMeters, sample.satellitesUsed, sample.phoneBatteryPercent,
+                sample.quality, flags);
+    }
+
+    private boolean writePayloadLine(String line) {
+        long token = generation.get();
+        try {
+            writeLine(line);
+            return true;
+        } catch (IOException e) {
+            connectionLost(token, "write failed: " + safeMessage(e));
+            return false;
+        }
     }
 
     /** Starts the physical connection attempt off the main thread. */
@@ -92,6 +119,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     protected final void startConnectionAttempt() {
         if (userDisconnected) return;
+        clearLastValidObservation();
         cancelReconnect();
         setState(ConnectionState.CONNECTING, "Opening " + getDeviceName());
         connector.execute(this::connectAndHandshake);
@@ -125,7 +153,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
             heartbeatWaitingForPong = false;
             nextReconnectDelaySeconds = 1L;
             setState(ConnectionState.CONNECTED,
-                    "PING/PONG verified · application payload commands are not defined");
+                    "PING/PONG verified · GPS/SOS lines are handed to the ESP32 · base delivery not confirmed");
             startHeartbeat(token);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -163,18 +191,29 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     }
 
     private void processLine(String line) {
-        if (!PONG.equals(line)) {
-            // No other firmware line commands are defined by the supplied sketch.
+        if (PONG.equals(line)) {
+            CountDownLatch latch = handshakeLatch;
+            if (latch != null) {
+                latch.countDown();
+                return;
+            }
+            if (state == ConnectionState.CONNECTED) {
+                heartbeatWaitingForPong = false;
+                missedHeartbeats = 0;
+            }
             return;
         }
-        CountDownLatch latch = handshakeLatch;
-        if (latch != null) {
-            latch.countDown();
+
+        HikerDownlink downlink = Esp32LineProtocol.parseDownlinkLine(line);
+        if (downlink == null) {
+            Log.w(TAG, "Ignoring malformed downlink line");
             return;
         }
-        if (state == ConnectionState.CONNECTED) {
-            heartbeatWaitingForPong = false;
-            missedHeartbeats = 0;
+        Listener current = listener;
+        if (current != null) {
+            mainHandler.post(() -> {
+                if (listener == current) current.onDownlink(downlink);
+            });
         }
     }
 
@@ -218,6 +257,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     private void connectionLost(long token, String message) {
         if (generation.get() != token || state != ConnectionState.CONNECTED || userDisconnected) return;
+        clearLastValidObservation();
         generation.incrementAndGet();
         if (heartbeatTask != null) heartbeatTask.cancel(false);
         heartbeatWaitingForPong = false;
@@ -239,6 +279,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     @Override public void disconnect() {
         boolean notify = state != ConnectionState.DISCONNECTED;
+        clearLastValidObservation();
         userDisconnected = true;
         generation.incrementAndGet();
         cancelReconnect();
@@ -248,6 +289,12 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         setState(ConnectionState.DISCONNECTED, "Disconnected by user", notify);
         connector.shutdownNow();
         scheduler.shutdownNow();
+    }
+
+    /** Clears the remembered GPS position so it cannot be reused after a link transition. */
+    private void clearLastValidObservation() {
+        lastValidObservation = null;
+        lastValidObservationTimeMs = 0L;
     }
 
     /** Called after the user disconnects, for receiver cleanup in concrete transports. */

@@ -776,7 +776,10 @@ public final class LocationTrackingService extends Service {
                         && activeTransport.sendEmergency(flags);
                 if (!accepted) {
                     publishSafetyEvent("BOARD_SEND_REJECTED",
-                            "SOS not sent / not supported by this device link", true);
+                            "SOS not sent yet · no recent GPS position or link problem. Call or text for help.", true);
+                } else if (!(activeTransport instanceof FakeEsp32Transport)) {
+                    publishSafetyEvent("SOS_HANDOFF",
+                            "SOS handed to ESP32 · NOT confirmed by base yet", false);
                 }
             } catch (RuntimeException e) {
                 publishSafetyEvent("BOARD_ERROR", "Could not submit emergency flag", true);

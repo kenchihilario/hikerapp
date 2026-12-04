@@ -534,7 +534,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         sosLp.topMargin = dp(8);
         dock.addView(sosFrame, sosLp);
 
-        TextView footer = text("Saved on this phone only. Nothing is uploaded.", 12, MUTED, false);
+        TextView footer = text("Saved on this phone. GPS/SOS lines may be handed to a real ESP32 while connected; base delivery is not confirmed.", 12, MUTED, false);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footerLp = params(-1, -2);
         footerLp.topMargin = dp(6);
@@ -826,7 +826,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             String transportName = transportManager.getSelectedType() == TransportType.BLUETOOTH
                     ? "Bluetooth" : "USB";
             connectionStripText.setText(testMode
-                    ? transportName + " link connected · PING/PONG verified. Payload commands are not defined."
+                    ? transportName + " link connected · PING/PONG verified · GPS/SOS lines are handed to the ESP32. Base delivery is not confirmed."
                     : "LIVE mode · " + transportName + " link connected · PING/PONG verified. Base Camp delivery is not confirmed.");
         }
     }
