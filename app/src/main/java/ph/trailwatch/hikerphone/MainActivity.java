@@ -1797,6 +1797,15 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 transportDeviceLabels.add(name + " · " + device.getAddress());
                 if (device.getAddress().equals(lastAddress)) selected = i;
             }
+            if (selected < 0 && !pairedBluetoothDevices.isEmpty()) {
+                selected = 0;
+                for (int i = 0; i < pairedBluetoothDevices.size(); i++) {
+                    if ("ESP32_Tracker".equals(safeBluetoothName(pairedBluetoothDevices.get(i)))) {
+                        selected = i;
+                        break;
+                    }
+                }
+            }
             if (pairedBluetoothDevices.isEmpty()) transportDeviceLabels.add("No paired devices · pair ESP32_Tracker");
         } else if (type == TransportType.USB) {
             supportedUsbDevices.addAll(transportManager.getSupportedUsbDevices());
@@ -1877,6 +1886,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     }
 
     private void connectSelectedBluetooth() {
+        if (selectedDeviceIndex < 0) selectedDeviceIndex = deviceSpinner.getSelectedItemPosition();
         if (selectedDeviceIndex < 0 || selectedDeviceIndex >= pairedBluetoothDevices.size()) {
             transportManager.reportError(TransportType.BLUETOOTH, "No paired device selected. Pair ESP32_Tracker in Bluetooth settings.");
             return;
