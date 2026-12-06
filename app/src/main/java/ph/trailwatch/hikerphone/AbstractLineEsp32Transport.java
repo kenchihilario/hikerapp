@@ -22,7 +22,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     private static final long HEARTBEAT_PERIOD_SECONDS = 4L;
     private static final String TAG = "Esp32LineTransport";
 
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile Handler mainHandler;
     private final ExecutorService connector = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "esp32-connect");
         thread.setDaemon(true);
@@ -51,6 +51,23 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     protected AbstractLineEsp32Transport() { }
 
+    private Handler mainHandler() {
+        Handler current = mainHandler;
+        if (current == null) {
+            synchronized (this) {
+                current = mainHandler;
+                if (current == null) {
+                    current = new Handler(Looper.getMainLooper());
+                    mainHandler = current;
+                }
+            }
+        }
+        return current;
+    }
+
+    /** Clock seam for deterministic tests of the emergency observation age limit. */
+    protected long currentTimeMillis() { return System.currentTimeMillis(); }
+
     /** Opens the physical transport; called from a background connection thread. */
     protected abstract void openPhysical() throws IOException;
 
@@ -73,7 +90,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         if (!isConnected() || sample == null) return false;
         String line = buildGpsLine(sample, flags);
         if (line == null) return false;
-        lastValidObservationTimeMs = System.currentTimeMillis();
+        lastValidObservationTimeMs = currentTimeMillis();
         lastValidObservation = sample;
         return writePayloadLine(line);
     }
@@ -81,7 +98,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     /** Writes the latest valid GPS position with the emergency flag supplied by the service. */
     @Override public final boolean sendEmergency(HikerFlags flags) {
         GpsSample sample = lastValidObservation;
-        long observationAgeMs = System.currentTimeMillis() - lastValidObservationTimeMs;
+        long observationAgeMs = currentTimeMillis() - lastValidObservationTimeMs;
         if (!isConnected() || sample == null || observationAgeMs < 0
                 || observationAgeMs > MAX_EMERGENCY_OBSERVATION_AGE_MS) return false;
         String line = buildGpsLine(sample, flags);
@@ -211,7 +228,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         }
         Listener current = listener;
         if (current != null) {
-            mainHandler.post(() -> {
+            mainHandler().post(() -> {
                 if (listener == current) current.onDownlink(downlink);
             });
         }
@@ -266,8 +283,13 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         setState(ConnectionState.DISCONNECTED, message);
         long delay = nextReconnectDelaySeconds;
         nextReconnectDelaySeconds = Math.min(30L, nextReconnectDelaySeconds * 2L);
-        Log.w(TAG, getDeviceName() + " disconnected; retrying in " + delay + "s: " + message);
+        logReconnectScheduled(message, delay);
         reconnectTask = scheduler.schedule(this::startConnectionAttempt, delay, TimeUnit.SECONDS);
+    }
+
+    /** Logs an automatic reconnect; overridable so local JVM tests avoid Android logging APIs. */
+    protected void logReconnectScheduled(String message, long delaySeconds) {
+        Log.w(TAG, getDeviceName() + " disconnected; retrying in " + delaySeconds + "s: " + message);
     }
 
     protected final void reportConnectionError(String message) {
@@ -315,7 +337,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         if (!notify || old == value && value == ConnectionState.DISCONNECTED) return;
         Listener current = listener;
         if (current == null) return;
-        mainHandler.post(() -> {
+        mainHandler().post(() -> {
             if (listener != current) return;
             current.onStateChanged(value, message);
             if (value == ConnectionState.CONNECTED) current.onConnected();

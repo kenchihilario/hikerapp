@@ -253,7 +253,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 selectOperatingMode(true);
                 new AlertDialog.Builder(this)
                         .setTitle("Switch to LIVE mode?")
-                        .setMessage("LIVE mode turns off the TEST flag and hides the simulator. GPS and safety records stay on this phone; nothing is sent to Base Camp because the ESP32 adapter is not connected.")
+                        .setMessage("LIVE mode turns off the TEST flag and hides the simulator. GPS and safety records stay on this phone. If an ESP32 is connected, GPS/SOS lines are handed to it, but base delivery is not confirmed.")
                         .setNegativeButton("Stay in TEST", (dialog, which) -> selectOperatingMode(true))
                         .setPositiveButton("Switch to LIVE", (dialog, which) -> applyOperatingMode(false))
                         .setOnCancelListener(dialog -> selectOperatingMode(true))
@@ -384,7 +384,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
         LinearLayout nodeCard = card();
         TextView nodeLabel = label("HIKER NODE ID");
-        nodeField = field("Your assigned ID, e.g. H1", false);
+        nodeField = field("Node ID from the dashboard, e.g. N1", false);
         nodeField.setText(prefs.getString("node_id", ""));
         nodeLabel.setLabelFor(nodeField.getId());
         nodeCard.addView(nodeLabel);
@@ -795,13 +795,13 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private void updateNodeIdState(boolean showInvalid) {
         if (nodeField == null) return;
         String value = nodeField.getText().toString().trim();
-        boolean valid = value.matches("[A-Za-z0-9_-]{1,32}");
+        boolean valid = value.matches("[A-Za-z0-9_-]{1,16}");
         boolean active = prefs != null && prefs.getBoolean("tracking_active", false);
         if (valid) {
             nodeErrorView.setVisibility(View.GONE);
             nodeField.setBackground(getDrawable(R.drawable.tw_field));
         } else {
-            nodeErrorView.setText(value.isEmpty() ? "Enter your ID to continue." : "Use 1–32 letters, numbers, _ or -.");
+            nodeErrorView.setText(value.isEmpty() ? "Enter your ID to continue." : "Use 1–16 letters, numbers, _ or -.");
             nodeErrorView.setVisibility(View.VISIBLE);
             nodeField.setBackground(getDrawable(R.drawable.tw_field_error));
         }
@@ -877,7 +877,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void triggerSOS() {
         String nodeId = nodeField.getText().toString().trim();
-        if (!nodeId.matches("[A-Za-z0-9_-]{1,32}")) {
+        if (!nodeId.matches("[A-Za-z0-9_-]{1,16}")) {
             updateNodeIdState(true);
             sosTitleView.setText("Hold for SOS");
             sosSubtitleView.setText("Enter your hiker ID first");
@@ -938,7 +938,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             return;
         }
         String nodeId = nodeField.getText().toString().trim();
-        if (!nodeId.matches("[A-Za-z0-9_-]{1,32}")) {
+        if (!nodeId.matches("[A-Za-z0-9_-]{1,16}")) {
             updateNodeIdState(true);
             return;
         }
@@ -1084,6 +1084,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((LocationTrackingService.LocalBinder) binder).getService();
+            service.setTestMode(prefs.getBoolean("test_mode", true));
             service.setListener(new LocationTrackingService.Listener() {
                 @Override public void onSample(GpsSample sample, long records) { showSample(sample, records); }
                 @Override public void onGpsFix(Location location, Integer satellites, long records) {
@@ -1342,7 +1343,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         if (trackButton == null) return;
         trackButton.setText(active ? "Stop tracking" : "Start GPS tracking");
         trackButton.setBackground(getDrawable(active ? R.drawable.tw_button_ghost : R.drawable.tw_button_primary));
-        trackButton.setEnabled(active || (nodeField != null && nodeField.getText().toString().trim().matches("[A-Za-z0-9_-]{1,32}")));
+        trackButton.setEnabled(active || (nodeField != null && nodeField.getText().toString().trim().matches("[A-Za-z0-9_-]{1,16}")));
         trackButton.setTextColor(getColor(active ? R.color.tw_text_primary
                 : trackButton.isEnabled() ? R.color.tw_on_primary : R.color.tw_disabled_text));
     }
@@ -1376,7 +1377,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         selectOperatingMode(testMode);
         if (service != null) service.setTestMode(testMode);
         else if (previous != testMode) appendLocalEvent(testMode ? "TEST_MODE_ON" : "LIVE_MODE_ON",
-                testMode ? "TEST mode enabled · records marked TEST" : "LIVE mode selected · local records only; no ESP32 delivery", false);
+                testMode ? "TEST mode enabled · records marked TEST" : "LIVE mode selected · records stay on this phone; ESP32 handoff only while connected, base delivery not confirmed", false);
         if (!testMode) resetSimulationState();
         updateModeDisplay();
     }
@@ -2093,7 +2094,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         transportManager.autoConnectLastBluetooth();
         if (prefs.getBoolean("tracking_active", false)) {
             String nodeId = prefs.getString("node_id", "");
-            if (nodeId.matches("[A-Za-z0-9_-]{1,32}")) startTrackingService(nodeId);
+            if (nodeId.matches("[A-Za-z0-9_-]{1,16}")) startTrackingService(nodeId);
             else prefs.edit().putBoolean("tracking_active", false).apply();
         }
     }
