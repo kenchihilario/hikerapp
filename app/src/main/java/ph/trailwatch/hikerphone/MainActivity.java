@@ -5,6 +5,10 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
+import android.animation.LayoutTransition;
+import android.animation.ValueAnimator;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.IntentFilter;
@@ -19,6 +23,9 @@ import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -30,6 +37,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
@@ -55,11 +63,16 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class MainActivity extends Activity implements TransportManager.Listener {
+    private static final PathInterpolator UI_EASING = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
     private static final int LOCATION_PERMISSION_REQUEST = 10;
     private static final int EXPORT_REQUEST = 11;
     private static final int BLUETOOTH_PERMISSION_REQUEST = 12;
     private static final int BLUETOOTH_ENABLE_REQUEST = 13;
     private static final int DEFAULT_USB_BAUD_RATE = 115200;
+    private static final String ESP32_BLUETOOTH_NAME = "ESP32_Tracker";
+    private static final String TRAILHIKE_BLUETOOTH_NAME = "TrailHike";
+    private static final String ESP32_PAIRING_NAMES_HINT =
+            "\"" + TRAILHIKE_BLUETOOTH_NAME + "\" (or \"" + ESP32_BLUETOOTH_NAME + "\")";
     private int BG;
     private int TEXT;
     private int MUTED;
@@ -71,6 +84,8 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private EditText nodeField;
     private EditText movementThresholdField;
+    private EditText inactivityStillnessField;
+    private EditText inactivityResponseField;
     private TextView stateView;
     private TextView gpsView;
     private TextView safetyView;
@@ -85,11 +100,32 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private TextView connectionStripText;
     private TextView permissionStatusView;
     private TextView gpsStatusView;
+    private TextView gpsStateView;
+    private TextView skyStatusView;
+    private TextView gpsSourceHintView;
     private TextView bluetoothStatusView;
     private TextView esp32LinkStatusView;
     private TextView batteryStatusView;
+    private Button checkpointButton;
+    private TextView detailsToggle;
+    private TextView trackHelpView;
+    private LinearLayout detailsContainer;
+    private LinearLayout skyStatusRow;
+    private LinearLayout nodeCard;
+    private ScrollView homeScrollView;
+    private StatusRowViews locationRow;
+    private StatusRowViews gpsRow;
+    private StatusRowViews bluetoothRow;
+    private StatusRowViews esp32Row;
+    private StatusRowViews batteryRow;
+    private StatusRowViews skyRow;
+    private Button locationFixButton;
+    private boolean detailsExpanded;
     private long lastFixTimeMillis;
     private long trackingStartedAtMillis;
+    private long lastEstimatedFixTimeMillis;
+    private GpsSample latestGpsSample;
+    private GpsSample latestEstimatedSample;
     private String lastFixProvider;
     private Float lastFixAccuracy;
     private Integer lastFixSatellites;
@@ -109,6 +145,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private final Runnable gpsAgeUpdater = new Runnable() {
         @Override public void run() {
             updateGpsStatus();
+            updateGpsPositionDisplay();
             mainHandler.postDelayed(this, 1000L);
         }
     };
@@ -154,6 +191,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private boolean sosHoldTriggered;
     private boolean suppressDesignCallback;
     private boolean changingModeSelection;
+    private int lastAnimatedModeId = View.NO_ID;
     private TransportManager transportManager;
     private SharedPreferences prefs;
     private final Handler mainHandler = new Handler(android.os.Looper.getMainLooper());
@@ -178,11 +216,16 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         MUTED = getColor(R.color.tw_text_secondary);
         HINT = getColor(R.color.tw_hint);
         GREEN = getColor(R.color.tw_primary);
-        AMBER = getColor(R.color.tw_test_amber);
+        AMBER = getColor(R.color.tw_warn_text);
         ERROR = getColor(R.color.tw_error);
         ERROR_TEXT = getColor(R.color.tw_error_text);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
+        if (Build.VERSION.SDK_INT >= 26) {
+            View decor = getWindow().getDecorView();
+            decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                    | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         prefs = getSharedPreferences("hiker", MODE_PRIVATE);
         transportManager = TransportManager.getInstance(getApplicationContext());
@@ -197,6 +240,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         root.setBackgroundColor(BG);
 
         ScrollView scroll = new ScrollView(this);
+        homeScrollView = scroll;
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, 0, 1f);
@@ -204,18 +248,36 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(20), dp(12), dp(20), dp(12));
+        page.setPadding(dp(20), dp(16), dp(20), dp(16));
+        if (animationsEnabled()) {
+            LayoutTransition transitions = new LayoutTransition();
+            transitions.setDuration(240L);
+            transitions.setInterpolator(LayoutTransition.APPEARING, UI_EASING);
+            transitions.setInterpolator(LayoutTransition.CHANGE_APPEARING, UI_EASING);
+            transitions.setInterpolator(LayoutTransition.DISAPPEARING, UI_EASING);
+            transitions.setInterpolator(LayoutTransition.CHANGE_DISAPPEARING, UI_EASING);
+            transitions.setInterpolator(LayoutTransition.CHANGING, UI_EASING);
+            transitions.setAnimateParentHierarchy(false);
+            page.setLayoutTransition(transitions);
+        }
         scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
 
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logoMark = new ImageView(this);
+        logoMark.setImageResource(R.drawable.tw_brand_mark);
+        logoMark.setContentDescription("Trailwatch logo");
+        logoMark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        logoLp.rightMargin = dp(12);
+        header.addView(logoMark, logoLp);
+
         LinearLayout identity = new LinearLayout(this);
         identity.setOrientation(LinearLayout.VERTICAL);
-        TextView brand = label("TRAILWATCH");
-        brand.setTextColor(GREEN);
-        brand.setLetterSpacing(0.09f);
+        TextView brand = text("trailwatch", 20, TEXT, true);
         identity.addView(brand);
-        TextView title = text("Hiker", 22, TEXT, true);
+        TextView title = text("HIKER", 11, MUTED, true);
+        title.setLetterSpacing(0.12f);
         identity.addView(title);
         header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1f));
 
@@ -225,9 +287,9 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         modeSelector.setPadding(dp(3), dp(3), dp(3), dp(3));
         testModeOption = modeOption("TEST", R.drawable.tw_mode_test, "TEST mode");
         liveModeOption = modeOption("LIVE", R.drawable.tw_mode_live, "LIVE mode");
-        testModeOption.setMinWidth(dp(76));
+        testModeOption.setMinWidth(dp(64));
         testModeOption.setMinHeight(dp(48));
-        liveModeOption.setMinWidth(dp(76));
+        liveModeOption.setMinWidth(dp(64));
         liveModeOption.setMinHeight(dp(48));
         modeSelector.addView(testModeOption, new RadioGroup.LayoutParams(-2, -2));
         modeSelector.addView(liveModeOption, new RadioGroup.LayoutParams(-2, -2));
@@ -240,7 +302,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 selectOperatingMode(true);
                 new AlertDialog.Builder(this)
                         .setTitle("Switch to LIVE mode?")
-                        .setMessage("LIVE mode turns off the TEST flag and hides the simulator. GPS and safety records stay on this phone; nothing is sent to Base Camp because the ESP32 adapter is not connected.")
+                        .setMessage("LIVE mode turns off the TEST flag and hides the simulator. GPS and safety records stay on this phone. If an ESP32 is connected, GPS/SOS lines are handed to it, but base delivery is not confirmed.")
                         .setNegativeButton("Stay in TEST", (dialog, which) -> selectOperatingMode(true))
                         .setPositiveButton("Switch to LIVE", (dialog, which) -> applyOperatingMode(false))
                         .setOnCancelListener(dialog -> selectOperatingMode(true))
@@ -266,16 +328,55 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 getColor(R.color.tw_warn_text), false);
         strip.addView(connectionStripText, new LinearLayout.LayoutParams(0, -2, 1f));
         addBlock(page, strip);
-        permissionStatusView = text("", 12, MUTED, false);
-        addBlock(page, permissionStatusView);
-        gpsStatusView = text("GPS · permission unknown · services unknown · service STOPPED · no fix", 13, MUTED, false);
-        addBlock(page, gpsStatusView);
-        bluetoothStatusView = text("Phone Bluetooth · unknown", 13, MUTED, false);
-        addBlock(page, bluetoothStatusView);
-        esp32LinkStatusView = text("ESP32 Link · DISCONNECTED", 13, MUTED, false);
-        addBlock(page, esp32LinkStatusView);
-        batteryStatusView = text("Battery · —", 13, MUTED, false);
-        addBlock(page, batteryStatusView);
+        LinearLayout statusCard = card();
+        statusCard.addView(label("STATUS"));
+
+        locationRow = addCompactStatusRow(statusCard, "Location");
+        locationFixButton = button("Fix", R.drawable.tw_button_ghost);
+        locationFixButton.setTextSize(12);
+        LinearLayout.LayoutParams fixLp = new LinearLayout.LayoutParams(dp(48), -2);
+        fixLp.leftMargin = dp(4);
+        locationRow.row.addView(locationFixButton, fixLp);
+        locationFixButton.setOnClickListener(v -> openAppSettings());
+
+        gpsRow = addCompactStatusRow(statusCard, "GPS");
+        bluetoothRow = addCompactStatusRow(statusCard, "Bluetooth");
+        esp32Row = addCompactStatusRow(statusCard, "ESP32 link");
+        batteryRow = addCompactStatusRow(statusCard, "Battery");
+        skyRow = addCompactStatusRow(statusCard, "Sky");
+        skyStatusRow = skyRow.row;
+        skyStatusRow.setVisibility(View.GONE);
+
+        detailsToggle = text("Details  ⌄", 12, MUTED, true);
+        detailsToggle.setSingleLine(true);
+        detailsToggle.setMinHeight(dp(36));
+        detailsToggle.setFocusable(true);
+        detailsToggle.setClickable(true);
+        detailsToggle.setContentDescription("Show GPS and permission details");
+        detailsToggle.setOnClickListener(v -> toggleStatusDetails());
+        statusCard.addView(detailsToggle, params(-1, -2));
+
+        detailsContainer = new LinearLayout(this);
+        detailsContainer.setOrientation(LinearLayout.VERTICAL);
+        detailsContainer.setVisibility(View.GONE);
+        permissionStatusView = detailLine("");
+        gpsStatusView = detailLine("GPS · permission unknown · services unknown · service STOPPED · no fix");
+        gpsStateView = detailLine("GPS state · waiting");
+        skyStatusView = detailLine("Sky: waiting for satellite status");
+        gpsSourceHintView = detailLine("GPS satellite = direct GPS_PROVIDER fix. Fused estimate = Android-selected sources; this app cannot tell whether Wi-Fi or mobile-network signals contributed.");
+        bluetoothStatusView = detailLine("Phone Bluetooth · unknown");
+        esp32LinkStatusView = detailLine("ESP32 Link · DISCONNECTED");
+        batteryStatusView = detailLine("Battery · —");
+        detailsContainer.addView(permissionStatusView, params(-1, -2));
+        detailsContainer.addView(gpsStatusView, params(-1, -2));
+        detailsContainer.addView(gpsStateView, params(-1, -2));
+        detailsContainer.addView(skyStatusView, params(-1, -2));
+        detailsContainer.addView(gpsSourceHintView, params(-1, -2));
+        detailsContainer.addView(bluetoothStatusView, params(-1, -2));
+        detailsContainer.addView(esp32LinkStatusView, params(-1, -2));
+        detailsContainer.addView(batteryStatusView, params(-1, -2));
+        statusCard.addView(detailsContainer, params(-1, -2));
+        addBlock(page, statusCard);
 
         locationErrorCard = buildLocationErrorCard();
         locationErrorCard.setVisibility(View.GONE);
@@ -302,6 +403,29 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         LinearLayout.LayoutParams gpsInfoLp = params(-1, -2);
         gpsInfoLp.topMargin = dp(4);
         gpsCard.addView(gpsView, gpsInfoLp);
+        checkpointButton = button("Hold still 30s · checkpoint", R.drawable.tw_button_ghost);
+        LinearLayout.LayoutParams checkpointLp = params(-1, -2);
+        checkpointLp.topMargin = dp(8);
+        gpsCard.addView(checkpointButton, checkpointLp);
+        checkpointButton.setOnTouchListener((view, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                if (service == null || !service.isActive()) {
+                    Toast.makeText(this, "Start GPS tracking before checkpoint capture", Toast.LENGTH_SHORT).show();
+                } else if (service.beginCheckpointCapture()) {
+                    checkpointButton.setText("Keep holding still for 30 seconds");
+                }
+                return true;
+            }
+            if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
+                String result = service == null ? "Tracking stopped" : service.finishCheckpointCapture();
+                checkpointButton.setText("Hold still 30s · checkpoint");
+                Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                if (service != null) recordsValue.setText(Long.toString(service.getRecordCount()));
+                if (event.getAction() == MotionEvent.ACTION_UP) view.performClick();
+                return true;
+            }
+            return true;
+        });
         skeletonLong = skeletonBar(0.72f);
         skeletonShort = skeletonBar(0.46f);
         gpsCard.addView(skeletonLong);
@@ -316,6 +440,10 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         gpsCard.addView(divider, dividerLp);
         LinearLayout metrics = new LinearLayout(this);
         metrics.setOrientation(LinearLayout.HORIZONTAL);
+        metrics.setBackground(getDrawable(R.drawable.tw_metrics));
+        metrics.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams metricsLp = params(-1, -2);
+        metricsLp.topMargin = dp(10);
         metrics.addView(metric("FIX", "—"), new LinearLayout.LayoutParams(0, -2, 1f));
         View metricGap1 = new View(this);
         metrics.addView(metricGap1, new LinearLayout.LayoutParams(dp(10), 1));
@@ -326,7 +454,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         fixValue = (TextView) ((LinearLayout) metrics.getChildAt(0)).getChildAt(1);
         recordsValue = (TextView) ((LinearLayout) metrics.getChildAt(2)).getChildAt(1);
         taggedValue = (TextView) ((LinearLayout) metrics.getChildAt(4)).getChildAt(1);
-        gpsCard.addView(metrics);
+        gpsCard.addView(metrics, metricsLp);
         safetyView = text("", 14, GREEN, true);
         LinearLayout.LayoutParams safetyLp = params(-1, -2);
         safetyLp.topMargin = dp(10);
@@ -340,9 +468,9 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         cancelSosButton.setOnClickListener(v -> confirmCancelSos());
         addBlock(page, gpsCard);
 
-        LinearLayout nodeCard = card();
+        nodeCard = card();
         TextView nodeLabel = label("HIKER NODE ID");
-        nodeField = field("Your assigned ID, e.g. H1", false);
+        nodeField = field("Node ID from the dashboard, e.g. N1", false);
         nodeField.setText(prefs.getString("node_id", ""));
         nodeLabel.setLabelFor(nodeField.getId());
         nodeCard.addView(nodeLabel);
@@ -363,6 +491,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         designSpinner = new Spinner(this);
         designSpinner.setId(View.generateViewId());
         designSpinner.setMinimumHeight(dp(48));
+        designSpinner.setPopupBackgroundDrawable(getDrawable(R.drawable.tw_card));
         linkLabel.setLabelFor(designSpinner.getId());
         String[] transportTypes = {"Bluetooth Classic SPP", "USB serial", "Simulated (TEST only)"};
         ArrayAdapter<String> transportAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, transportTypes);
@@ -383,6 +512,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         deviceSpinner = new Spinner(this);
         deviceSpinner.setId(View.generateViewId());
         deviceSpinner.setMinimumHeight(dp(48));
+        deviceSpinner.setPopupBackgroundDrawable(getDrawable(R.drawable.tw_card));
         deviceArrayAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, transportDeviceLabels);
         deviceArrayAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         deviceSpinner.setAdapter(deviceArrayAdapter);
@@ -418,7 +548,21 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 ? Float.toString(prefs.getFloat("movement_threshold_meters", 0f)) : "");
         inactivityCard.addView(inactivityLabel);
         inactivityCard.addView(movementThresholdField);
-        TextView inactivityHint = text("30 min stillness - ARE YOU OK? - emergency after 15 sec", 12, MUTED, false);
+        TextView stillnessLabel = label("MINUTES BEFORE ARE YOU OK?");
+        inactivityStillnessField = field("30", false);
+        inactivityStillnessField.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        inactivityStillnessField.setText(Integer.toString(prefs.getInt("inactivity_stillness_minutes", 30)));
+        stillnessLabel.setLabelFor(inactivityStillnessField.getId());
+        inactivityCard.addView(stillnessLabel);
+        inactivityCard.addView(inactivityStillnessField);
+        TextView responseLabel = label("SECONDS TO RESPOND");
+        inactivityResponseField = field("15", false);
+        inactivityResponseField.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        inactivityResponseField.setText(Integer.toString(prefs.getInt("inactivity_response_seconds", 15)));
+        responseLabel.setLabelFor(inactivityResponseField.getId());
+        inactivityCard.addView(responseLabel);
+        inactivityCard.addView(inactivityResponseField);
+        TextView inactivityHint = text("Leave distance blank to disable the inactivity check.", 12, MUTED, false);
         LinearLayout.LayoutParams inactivityHintLp = params(-1, -2);
         inactivityHintLp.topMargin = dp(3);
         inactivityCard.addView(inactivityHint, inactivityHintLp);
@@ -429,23 +573,38 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         thresholdErrorView.setVisibility(View.GONE);
         addBlock(page, inactivityCard);
 
-        addBlock(page, buildUtilityRow());
+        LinearLayout toolsCard = card();
+        toolsCard.addView(label("TOOLS"));
+        toolsCard.addView(buildUtilityRow());
+        addBlock(page, toolsCard);
 
         simulationCard = buildSimulatorPanel();
 
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.VERTICAL);
-        dock.setPadding(dp(20), dp(8), dp(20), dp(8));
+        dock.setPadding(dp(20), dp(4), dp(20), dp(4));
         trackButton = new Button(this, null, 0, R.style.WidgetTrailwatchPrimaryButton);
         trackButton.setAllCaps(false);
         trackButton.setTextSize(16);
         trackButton.setGravity(Gravity.CENTER);
         trackButton.setMinimumHeight(dp(56));
-        trackButton.setOnClickListener(v -> onTrackPressed());
+        trackButton.setOnClickListener(v -> {
+            boolean active = prefs.getBoolean("tracking_active", false);
+            if (!active && !isNodeIdValid()) {
+                scrollToNodeId();
+                return;
+            }
+            onTrackPressed();
+        });
         dock.addView(trackButton, params(-1, -2));
+        trackHelpView = text("Enter your hiker ID below to start", 12, MUTED, false);
+        trackHelpView.setSingleLine(true);
+        LinearLayout.LayoutParams trackHelpLp = params(-1, -2);
+        trackHelpLp.topMargin = dp(2);
+        dock.addView(trackHelpView, trackHelpLp);
 
         FrameLayout sosFrame = new FrameLayout(this);
-        sosFrame.setBackground(getDrawable(R.drawable.tw_button_sos));
+        sosFrame.setBackground(rippleBackground(R.drawable.tw_button_sos, true, 16));
         sosFrame.setMinimumHeight(dp(64));
         sosFrame.setClickable(true);
         sosFrame.setFocusable(true);
@@ -475,13 +634,14 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         sosTouchTarget.setOnTouchListener(this::onSosTouch);
         sosTouchTarget.setOnLongClickListener(v -> { if (!sosHoldTriggered) { sosHoldTriggered = true; triggerSOS(); } return true; });
         LinearLayout.LayoutParams sosLp = params(-1, -2);
-        sosLp.topMargin = dp(8);
+        sosLp.topMargin = dp(4);
         dock.addView(sosFrame, sosLp);
 
-        TextView footer = text("Saved on this phone only. Nothing is uploaded.", 12, MUTED, false);
+        TextView footer = text("Saved on this phone · delivery not confirmed", 12, MUTED, false);
+        footer.setSingleLine(true);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footerLp = params(-1, -2);
-        footerLp.topMargin = dp(6);
+        footerLp.topMargin = dp(2);
         dock.addView(footer, footerLp);
         root.addView(dock, params(-1, -2));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -495,8 +655,8 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 topInset = insets.getSystemWindowInsetTop();
                 bottomInset = insets.getSystemWindowInsetBottom();
             }
-            page.setPadding(dp(20), dp(12) + topInset, dp(20), dp(12));
-            dock.setPadding(dp(20), dp(8), dp(20), dp(8) + bottomInset);
+            page.setPadding(dp(20), dp(16) + topInset, dp(20), dp(16));
+            dock.setPadding(dp(20), dp(4), dp(20), dp(4) + bottomInset);
             return insets;
         });
 
@@ -515,7 +675,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         option.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         option.setGravity(Gravity.CENTER);
         option.setButtonDrawable((Drawable) null);
-        option.setBackground(getDrawable(background));
+        option.setBackground(rippleBackground(background, false, 24));
         option.setPadding(dp(8), 0, dp(8), 0);
         option.setMinHeight(dp(48));
         option.setContentDescription(description);
@@ -526,9 +686,124 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private LinearLayout card() {
         LinearLayout view = new LinearLayout(this, null, 0, R.style.TrailwatchCard);
         view.setOrientation(LinearLayout.VERTICAL);
-        view.setPadding(dp(14), dp(8), dp(14), dp(8));
+        view.setPadding(dp(16), dp(16), dp(16), dp(16));
         view.setBackground(getDrawable(R.drawable.tw_card));
         return view;
+    }
+
+    private static final class StatusRowViews {
+        final LinearLayout row;
+        final View dot;
+        final TextView value;
+
+        StatusRowViews(LinearLayout row, View dot, TextView value) {
+            this.row = row;
+            this.dot = dot;
+            this.value = value;
+        }
+    }
+
+    private StatusRowViews addCompactStatusRow(LinearLayout parent, String labelText) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(2), 0, dp(2));
+        View dot = new View(this);
+        LinearLayout.LayoutParams dotLp = params(dp(8), dp(8));
+        dotLp.rightMargin = dp(8);
+        row.addView(dot, dotLp);
+
+        TextView rowLabel = text(labelText, 13, TEXT, true);
+        rowLabel.setSingleLine(true);
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(dp(76), -2);
+        row.addView(rowLabel, labelLp);
+
+        TextView value = text("—", 13, MUTED, false);
+        value.setSingleLine(true);
+        value.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        row.addView(value, new LinearLayout.LayoutParams(0, -2, 1f));
+        parent.addView(row, params(-1, -2));
+        setStatusDot(dot, getColor(R.color.tw_disabled_text));
+        return new StatusRowViews(row, dot, value);
+    }
+
+    private TextView detailLine(String value) {
+        TextView view = text(value, 11, MUTED, false);
+        view.setGravity(Gravity.TOP);
+        return view;
+    }
+
+    private void toggleStatusDetails() {
+        detailsExpanded = !detailsExpanded;
+        if (animationsEnabled() && detailsContainer.getParent() instanceof ViewGroup) {
+            AutoTransition transition = new AutoTransition();
+            transition.setDuration(240L);
+            transition.setInterpolator(UI_EASING);
+            TransitionManager.beginDelayedTransition((ViewGroup) detailsContainer.getParent(), transition);
+        }
+        detailsContainer.setVisibility(detailsExpanded ? View.VISIBLE : View.GONE);
+        detailsToggle.setText(detailsExpanded ? "Details  ⌃" : "Details  ⌄");
+        detailsToggle.setContentDescription(detailsExpanded
+                ? "Hide GPS and permission details" : "Show GPS and permission details");
+    }
+
+    private void openAppSettings() {
+        Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName()));
+        startActivity(intent);
+    }
+
+    private boolean isNodeIdValid() {
+        return nodeField != null && nodeField.getText().toString().trim().matches("[A-Za-z0-9_-]{1,16}");
+    }
+
+    private void scrollToNodeId() {
+        if (nodeCard != null && homeScrollView != null) {
+            homeScrollView.post(() -> homeScrollView.smoothScrollTo(0, nodeCard.getTop()));
+        }
+        if (nodeField != null) nodeField.requestFocus();
+    }
+
+    private boolean animationsEnabled() {
+        return Build.VERSION.SDK_INT >= 26 && ValueAnimator.areAnimatorsEnabled();
+    }
+
+    private void animateScaleChange(View view) {
+        if (view == null || !animationsEnabled() || !view.isLaidOut()) return;
+        view.animate().cancel();
+        view.setScaleX(0.97f);
+        view.setScaleY(0.97f);
+        view.animate().scaleX(1f).scaleY(1f).setDuration(240L).setInterpolator(UI_EASING).start();
+    }
+
+    private void setTextWithScale(TextView view, String value) {
+        if (view == null || view.getText().toString().contentEquals(value)) return;
+        if (!animationsEnabled() || !view.isLaidOut()) {
+            view.setText(value);
+            return;
+        }
+        view.animate().cancel();
+        view.setScaleX(0.98f);
+        view.setScaleY(0.98f);
+        view.setText(value);
+        view.animate().scaleX(1f).scaleY(1f).setDuration(240L).setInterpolator(UI_EASING).start();
+    }
+
+    private void setStatusDot(View dot, int color) {
+        if (dot == null) return;
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(color);
+        dot.setBackground(circle);
+    }
+
+    private Drawable rippleBackground(int drawableId, boolean sos, int radiusDp) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.RECTANGLE);
+        mask.setColor(android.graphics.Color.WHITE);
+        mask.setCornerRadius(dp(radiusDp));
+        int rippleColor = getColor(sos ? R.color.tw_ripple_on_sos : R.color.tw_ripple);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), getDrawable(drawableId), mask);
     }
 
     private TextView label(String value) {
@@ -609,7 +884,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void addBlock(LinearLayout parent, View child) {
         LinearLayout.LayoutParams lp = params(-1, -2);
-        lp.topMargin = dp(12);
+        lp.topMargin = dp(16);
         parent.addView(child, lp);
     }
 
@@ -682,9 +957,9 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         view.setText(title);
         view.setTextSize(14);
         view.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        view.setTextColor(TEXT);
+        view.setTextColor(background == R.drawable.tw_button_primary ? getColor(R.color.tw_on_primary) : TEXT);
         view.setGravity(Gravity.CENTER);
-        view.setBackground(getDrawable(background));
+        view.setBackground(rippleBackground(background, false, 16));
         view.setMinimumHeight(dp(48));
         view.setMinHeight(dp(48));
         view.setPadding(dp(10), 0, dp(10), 0);
@@ -739,20 +1014,17 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private void updateNodeIdState(boolean showInvalid) {
         if (nodeField == null) return;
         String value = nodeField.getText().toString().trim();
-        boolean valid = value.matches("[A-Za-z0-9_-]{1,32}");
+        boolean valid = value.matches("[A-Za-z0-9_-]{1,16}");
         boolean active = prefs != null && prefs.getBoolean("tracking_active", false);
         if (valid) {
             nodeErrorView.setVisibility(View.GONE);
             nodeField.setBackground(getDrawable(R.drawable.tw_field));
         } else {
-            nodeErrorView.setText(value.isEmpty() ? "Enter your ID to continue." : "Use 1–32 letters, numbers, _ or -.");
+            nodeErrorView.setText(value.isEmpty() ? "Enter your ID to continue." : "Use 1–16 letters, numbers, _ or -.");
             nodeErrorView.setVisibility(View.VISIBLE);
             nodeField.setBackground(getDrawable(R.drawable.tw_field_error));
         }
-        if (trackButton != null) {
-            trackButton.setEnabled(active || valid);
-            trackButton.setTextColor(getColor(active || valid ? R.color.tw_on_primary : R.color.tw_disabled_text));
-        }
+        if (trackButton != null) updateTrackButton(active);
     }
 
     private void updateConnectionStrip() {
@@ -760,19 +1032,20 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         boolean testMode = prefs.getBoolean("test_mode", true);
         boolean connected = transportManager != null && transportManager.isConnected();
         boolean simulated = connected && transportManager.isSimulated();
+        String message;
         if (!connected) {
-            connectionStripText.setText(testMode
+            message = testMode
                     ? "Radio link not set up. GPS/SOS stay on phone."
-                    : "LIVE mode · local GPS only. ESP32 not connected. Nothing sent to Base Camp.");
+                    : "LIVE · no ESP32 link · delivery not confirmed";
         } else if (simulated) {
-            connectionStripText.setText("SIMULATED link · no real ESP32. Nothing sent to Base Camp.");
+            message = "SIMULATED link · no real ESP32 · delivery not confirmed";
         } else {
             String transportName = transportManager.getSelectedType() == TransportType.BLUETOOTH
                     ? "Bluetooth" : "USB";
-            connectionStripText.setText(testMode
-                    ? transportName + " link connected · PING/PONG verified. Payload commands are not defined."
-                    : "LIVE mode · " + transportName + " link connected · PING/PONG verified. Base Camp delivery is not confirmed.");
+            message = (testMode ? "" : "LIVE · ") + transportName
+                    + " link connected · delivery not confirmed";
         }
+        setTextWithScale(connectionStripText, message);
     }
 
     private void showLocationError(String message) {
@@ -821,7 +1094,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void triggerSOS() {
         String nodeId = nodeField.getText().toString().trim();
-        if (!nodeId.matches("[A-Za-z0-9_-]{1,32}")) {
+        if (!nodeId.matches("[A-Za-z0-9_-]{1,16}")) {
             updateNodeIdState(true);
             sosTitleView.setText("Hold for SOS");
             sosSubtitleView.setText("Enter your hiker ID first");
@@ -882,15 +1155,102 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             return;
         }
         String nodeId = nodeField.getText().toString().trim();
-        if (!nodeId.matches("[A-Za-z0-9_-]{1,32}")) {
+        if (!nodeId.matches("[A-Za-z0-9_-]{1,16}")) {
             updateNodeIdState(true);
             return;
         }
-        if (!saveMovementThreshold()) return;
+        if (!saveInactivitySettings()) return;
         prefs.edit().putString("node_id", nodeId).apply();
         requestedStart = true;
+        showPreTrackingChecklist(() -> requestForegroundLocationWithExplanation());
+    }
 
-        requestForegroundLocationWithExplanation();
+    private void showPreTrackingChecklist(Runnable onContinue) {
+        LocationManager manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        boolean locationOn;
+        if (Build.VERSION.SDK_INT >= 28 && manager != null) locationOn = manager.isLocationEnabled();
+        else locationOn = manager != null && (manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                || manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER));
+        boolean precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        boolean gpsEnabled = manager != null && manager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        android.os.PowerManager power = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        boolean batteryExempt = Build.VERSION.SDK_INT < 23 || (power != null && power.isIgnoringBatteryOptimizations(getPackageName()));
+        android.app.NotificationManager notifications = getSystemService(android.app.NotificationManager.class);
+        boolean notificationsAllowed = (Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+                && notifications != null && notifications.areNotificationsEnabled();
+
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(dp(20), dp(8), dp(20), dp(4));
+        addChecklistRow(rows, "Location services", locationOn, android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+        addChecklistRow(rows, "Precise location permission", precise, android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        addChecklistRow(rows, "GPS provider", gpsEnabled, android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+        addChecklistRow(rows, "Battery optimization exemption", batteryExempt, "battery_settings");
+        addChecklistRow(rows, "Notifications allowed", notificationsAllowed, "notifications");
+        requestedStart = true;
+        new AlertDialog.Builder(this).setTitle("Pre-tracking checklist")
+                .setMessage("These settings are recommendations. You can continue if a row is not ready.")
+                .setView(rows)
+                .setNegativeButton("Cancel", (dialog, which) -> requestedStart = false)
+                .setPositiveButton("Start anyway", (dialog, which) -> onContinue.run())
+                .show();
+    }
+
+    private void addChecklistRow(LinearLayout parent, String title, boolean ready, String settingsAction) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView status = text(title + " · " + (ready ? "READY" : "NEEDS ATTENTION"), 13,
+                ready ? GREEN : AMBER, false);
+        row.addView(status, new LinearLayout.LayoutParams(0, -2, 1f));
+        if (!ready) {
+            Button open = button("Settings", R.drawable.tw_button_ghost);
+            open.setOnClickListener(view -> {
+                Intent intent;
+                if ("battery_settings".equals(settingsAction)) {
+                    openBatterySettings();
+                    return;
+                } else if ("notifications".equals(settingsAction)) {
+                    intent = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                } else if (android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS.equals(settingsAction)) {
+                    intent = new Intent(settingsAction, Uri.parse("package:" + getPackageName()));
+                } else {
+                    intent = new Intent(settingsAction);
+                }
+                try { startActivity(intent); } catch (RuntimeException ignored) {
+                    Toast.makeText(this, "Open Trailwatch in system settings", Toast.LENGTH_SHORT).show();
+                }
+            });
+            row.addView(open, params(-2, -2));
+        }
+        LinearLayout.LayoutParams rowLp = params(-1, -2);
+        rowLp.bottomMargin = dp(4);
+        parent.addView(row, rowLp);
+    }
+
+    private boolean saveInactivitySettings() {
+        if (!saveMovementThreshold()) return false;
+        try {
+            int stillnessMinutes = Integer.parseInt(inactivityStillnessField.getText().toString().trim());
+            int responseSeconds = Integer.parseInt(inactivityResponseField.getText().toString().trim());
+            if (stillnessMinutes <= 0 || responseSeconds <= 0) throw new NumberFormatException();
+            prefs.edit()
+                    .putInt("inactivity_stillness_minutes", stillnessMinutes)
+                    .putInt("inactivity_response_seconds", responseSeconds)
+                    .apply();
+        } catch (NumberFormatException e) {
+            inactivityStillnessField.setBackground(getDrawable(R.drawable.tw_field_error));
+            inactivityResponseField.setBackground(getDrawable(R.drawable.tw_field_error));
+            thresholdErrorView.setText("Enter positive whole-minute and whole-second values.");
+            thresholdErrorView.setVisibility(View.VISIBLE);
+            return false;
+        }
+        inactivityStillnessField.setBackground(getDrawable(R.drawable.tw_field));
+        inactivityResponseField.setBackground(getDrawable(R.drawable.tw_field));
+        thresholdErrorView.setText("Enter a positive distance in meters.");
+        thresholdErrorView.setVisibility(View.GONE);
+        return true;
     }
 
     private boolean saveMovementThreshold() {
@@ -911,6 +1271,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             return false;
         }
         movementThresholdField.setBackground(getDrawable(R.drawable.tw_field));
+        thresholdErrorView.setText("Enter a positive distance in meters.");
         thresholdErrorView.setVisibility(View.GONE);
         return true;
     }
@@ -940,12 +1301,14 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((LocationTrackingService.LocalBinder) binder).getService();
+            service.setTestMode(prefs.getBoolean("test_mode", true));
             service.setListener(new LocationTrackingService.Listener() {
                 @Override public void onSample(GpsSample sample, long records) { showSample(sample, records); }
                 @Override public void onGpsFix(Location location, Integer satellites, long records) {
                     lastFixTimeMillis = System.currentTimeMillis();
                     Log.d("TrailwatchStatus", "GPS fix provider=" + location.getProvider() + " accuracyMeters=" + (location.hasAccuracy() ? location.getAccuracy() : "unknown") + " satellites=" + satellites + " samples=" + records);
                     updateGpsStatus(location, satellites, records);
+                    updateGpsPositionDisplay();
                 }
                 @Override public void onBatteryUpdate(int percent, boolean charging, long updatedAtMillis) {
                     phoneBatteryPercent = percent;
@@ -956,7 +1319,10 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 }
                 @Override public void onStatus(String message, boolean active) {
                     trackingServiceRunning = active;
-                    trackingStartedAtMillis = active ? System.currentTimeMillis() : trackingStartedAtMillis;
+                    if (active && service != null) {
+                        trackingStartedAtMillis = service.getTrackingStartedAtMillis();
+                        lastFixTimeMillis = service.getLastGpsFixTimeMillis();
+                    }
                     updateGpsStatus();
                     if (!active && service.isTransportSimulated()) service.installTransport(null, PhoneLinkDesign.BLE);
                     if (active) {
@@ -975,6 +1341,9 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                     }
                     updateTrackButton(prefs.getBoolean("tracking_active", false));
                     nodeField.setEnabled(!active);
+                    movementThresholdField.setEnabled(!active);
+                    inactivityStillnessField.setEnabled(!active);
+                    inactivityResponseField.setEnabled(!active);
                     updateModeDisplay();
                 }
                 @Override public void onSafetyEvent(String type, String message, boolean urgent, HikerFlags flags) {
@@ -999,6 +1368,9 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             });
             recordsValue.setText(Long.toString(service.getRecordCount()));
             updateTrackButton(service.isActive());
+            movementThresholdField.setEnabled(!service.isActive());
+            inactivityStillnessField.setEnabled(!service.isActive());
+            inactivityResponseField.setEnabled(!service.isActive());
             updateHardwareStatus();
         }
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -1009,22 +1381,92 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     };
 
     private void showSample(GpsSample s, long records) {
+        recordsValue.setText(Long.toString(records));
+        sessionSampleCount = records;
+        updateGpsStatus();
+        if (s.estimated) {
+            latestEstimatedSample = s;
+            lastEstimatedFixTimeMillis = System.currentTimeMillis();
+            updateGpsPositionDisplay();
+            return;
+        }
+
+        latestGpsSample = s;
         String accuracy = s.accuracyMeters == null ? "Unknown" : String.format(Locale.US, "%.1f m", s.accuracyMeters);
         String quality = s.quality;
         if (s.stale) quality += " · stale";
         if (s.mock) quality += " · mock";
         String sats = s.satellitesUsed == null ? "Sats —" : s.satellitesUsed + " sats";
         String battery = s.phoneBatteryPercent == null ? "Phone —" : "Phone " + s.phoneBatteryPercent + "%";
+        String position;
+        boolean weakGps = s.filteredHeld || "DEGRADED".equals(s.filteredQuality)
+                || "POOR".equals(s.filteredQuality);
+        if (s.filteredLatitude != null && s.filteredLongitude != null) {
+            String filteredAccuracy = s.filteredAccuracyM == null ? "—"
+                    : String.format(Locale.US, "%.1f m", s.filteredAccuracyM);
+            position = String.format(Locale.US, "Filtered %.6f, %.6f · accuracy %s · Raw %.6f, %.6f",
+                    s.filteredLatitude, s.filteredLongitude, filteredAccuracy, s.latitude, s.longitude);
+            if (s.filteredLocked) position += " · locked";
+            if (s.filteredHeld) position += " · held filtered position";
+        } else {
+            position = String.format(Locale.US, "Filtered — · Raw %.6f, %.6f", s.latitude, s.longitude);
+        }
         if (s.qualifiesAsInitialFix()) hasQualifyingFix = true;
         stateView.setText(hasQualifyingFix ? "Tracking" : "Waiting for GPS fix…");
-        gpsView.setText(String.format(Locale.US, "%.6f, %.6f  ·  %s  ·  %s", s.latitude, s.longitude, sats, battery));
+        gpsView.setText((weakGps ? "Weak GPS signal · " : "") + position + " · " + sats + " · " + battery);
+        gpsView.setTextColor(MUTED);
         fixValue.setText(quality + " · " + accuracy);
-        recordsValue.setText(Long.toString(records));
+        fixValue.setTextColor(MUTED);
         taggedValue.setText(s.flags != null && s.flags.testMode ? "TEST" : "REAL");
         taggedValue.setTextColor(s.flags != null && s.flags.testMode ? AMBER : GREEN);
         gpsSpinner.setVisibility(hasQualifyingFix ? View.GONE : View.VISIBLE);
         skeletonLong.setVisibility(View.GONE);
         skeletonShort.setVisibility(View.GONE);
+        updateGpsPositionDisplay();
+    }
+
+    private void updateGpsPositionDisplay() {
+        if (!trackingServiceRunning || gpsView == null) return;
+        long now = System.currentTimeMillis();
+        long gpsReference = Math.max(lastFixTimeMillis, trackingStartedAtMillis);
+        boolean gpsMissing = gpsReference > 0L && now - gpsReference >= 20_000L;
+        boolean fusedFresh = latestEstimatedSample != null && lastEstimatedFixTimeMillis > 0L
+                && now - lastEstimatedFixTimeMillis >= 0L && now - lastEstimatedFixTimeMillis <= 15_000L;
+        if (gpsMissing && fusedFresh) {
+            GpsSample estimate = latestEstimatedSample;
+            String accuracy = estimate.estimatedAccuracyM == null ? "unavailable"
+                    : String.format(Locale.US, "±%.1f m", estimate.estimatedAccuracyM);
+            String message = "No GPS — estimated position (fused; Wi-Fi/mobile network may contribute), accuracy " + accuracy;
+            if (estimate.estimatedLatitude != null && estimate.estimatedLongitude != null) {
+                message += String.format(Locale.US, " · %.6f, %.6f",
+                        estimate.estimatedLatitude, estimate.estimatedLongitude);
+            }
+            gpsView.setText(message);
+            gpsView.setTextColor(AMBER);
+            fixValue.setText("ESTIMATED · " + accuracy);
+            fixValue.setTextColor(AMBER);
+            return;
+        }
+        if (latestGpsSample != null) {
+            GpsSample gps = latestGpsSample;
+            String sats = gps.satellitesUsed == null ? "Sats —" : gps.satellitesUsed + " sats";
+            String battery = gps.phoneBatteryPercent == null ? "Phone —" : "Phone " + gps.phoneBatteryPercent + "%";
+            boolean weakGps = gps.filteredHeld || "DEGRADED".equals(gps.filteredQuality)
+                    || "POOR".equals(gps.filteredQuality);
+            String position;
+            if (gps.filteredLatitude != null && gps.filteredLongitude != null) {
+                String filteredAccuracy = gps.filteredAccuracyM == null ? "—"
+                        : String.format(Locale.US, "%.1f m", gps.filteredAccuracyM);
+                position = String.format(Locale.US, "Filtered %.6f, %.6f · accuracy %s · Raw %.6f, %.6f",
+                        gps.filteredLatitude, gps.filteredLongitude, filteredAccuracy, gps.latitude, gps.longitude);
+                if (gps.filteredLocked) position += " · locked";
+                if (gps.filteredHeld) position += " · held filtered position";
+            } else {
+                position = String.format(Locale.US, "Filtered — · Raw %.6f, %.6f", gps.latitude, gps.longitude);
+            }
+            gpsView.setText((weakGps ? "Weak GPS signal · " : "") + position + " · " + sats + " · " + battery);
+            gpsView.setTextColor(MUTED);
+        }
     }
 
     private void showInactivityPrompt(long seconds) {
@@ -1108,6 +1550,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     private void showLoadingState() {
         stateView.setText("Waiting for GPS fix…");
         gpsView.setText("Move to open sky. Records start at first fix.");
+        gpsView.setTextColor(MUTED);
         gpsSpinner.setVisibility(View.VISIBLE);
         skeletonLong.setVisibility(View.VISIBLE);
         skeletonShort.setVisibility(View.VISIBLE);
@@ -1115,11 +1558,26 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void updateTrackButton(boolean active) {
         if (trackButton == null) return;
-        trackButton.setText(active ? "Stop tracking" : "Start GPS tracking");
-        trackButton.setBackground(getDrawable(active ? R.drawable.tw_button_ghost : R.drawable.tw_button_primary));
-        trackButton.setEnabled(active || (nodeField != null && nodeField.getText().toString().trim().matches("[A-Za-z0-9_-]{1,32}")));
-        trackButton.setTextColor(getColor(active ? R.color.tw_text_primary
-                : trackButton.isEnabled() ? R.color.tw_on_primary : R.color.tw_disabled_text));
+        boolean validNode = isNodeIdValid();
+        setTextWithScale(trackButton, active ? "Stop tracking" : "Start GPS tracking");
+        trackButton.setEnabled(true);
+        if (active) {
+            trackButton.setBackground(rippleBackground(R.drawable.tw_button_ghost, false, 16));
+            trackButton.setTextColor(getColor(R.color.tw_text_primary));
+        } else if (validNode) {
+            trackButton.setBackground(rippleBackground(R.drawable.tw_button_primary, false, 16));
+            trackButton.setTextColor(getColor(R.color.tw_on_primary));
+        } else {
+            GradientDrawable disabled = new GradientDrawable();
+            disabled.setColor(getColor(R.color.tw_disabled_bg));
+            disabled.setCornerRadius(dp(16));
+            disabled.setStroke(dp(1), getColor(R.color.tw_border));
+            trackButton.setBackground(disabled);
+            trackButton.setTextColor(getColor(R.color.tw_hint));
+        }
+        if (trackHelpView != null) {
+            trackHelpView.setVisibility(!active && !validNode ? View.VISIBLE : View.GONE);
+        }
     }
 
     private boolean isLocationError(String message) {
@@ -1151,7 +1609,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         selectOperatingMode(testMode);
         if (service != null) service.setTestMode(testMode);
         else if (previous != testMode) appendLocalEvent(testMode ? "TEST_MODE_ON" : "LIVE_MODE_ON",
-                testMode ? "TEST mode enabled · records marked TEST" : "LIVE mode selected · local records only; no ESP32 delivery", false);
+                testMode ? "TEST mode enabled · records marked TEST" : "LIVE mode selected · records stay on this phone; ESP32 handoff only while connected, base delivery not confirmed", false);
         if (!testMode) resetSimulationState();
         updateModeDisplay();
     }
@@ -1162,6 +1620,11 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         boolean tracking = prefs.getBoolean("tracking_active", false);
         updateConnectionStrip();
         if (modeSelector != null) {
+            int selectedModeId = testMode ? testModeOption.getId() : liveModeOption.getId();
+            if (lastAnimatedModeId != View.NO_ID && lastAnimatedModeId != selectedModeId) {
+                animateScaleChange(testMode ? testModeOption : liveModeOption);
+            }
+            lastAnimatedModeId = selectedModeId;
             modeSelector.setEnabled(!tracking);
             testModeOption.setEnabled(!tracking);
             liveModeOption.setEnabled(!tracking);
@@ -1484,13 +1947,27 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void updatePermissionStatus() {
         if (permissionStatusView == null) return;
-        String loc = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ? "Location: on" : "Location: off";
-        String bg = Build.VERSION.SDK_INT < 29 || checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED ? "Background: on" : "Background: off";
-        String notify = Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ? "Notifications: on" : "Notifications: off";
+        boolean locationGranted = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        boolean backgroundGranted = Build.VERSION.SDK_INT < 29
+                || checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        boolean notificationsGranted = Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
         boolean bt = Build.VERSION.SDK_INT >= 31
-                ? checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                ? checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
                 : checkSelfPermission(Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED;
+        String loc = locationGranted ? "Location: on" : "Location: off";
+        String bg = backgroundGranted ? "Background: on" : "Background: off";
+        String notify = notificationsGranted ? "Notifications: on" : "Notifications: off";
         permissionStatusView.setText(loc + " · " + bg + " · " + notify + " · Bluetooth: " + (bt ? "permission on" : "permission off"));
+
+        if (locationRow != null) {
+            locationRow.value.setText(!locationGranted ? "Off"
+                    : backgroundGranted ? "On" : "On · Background off");
+            locationFixButton.setVisibility(!locationGranted || !backgroundGranted ? View.VISIBLE : View.GONE);
+            setStatusDot(locationRow.dot, !locationGranted ? ERROR
+                    : !backgroundGranted || !notificationsGranted || !bt ? AMBER : GREEN);
+        }
     }
 
     private void updateGpsStatus() {
@@ -1508,6 +1985,67 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 + " · " + (lastFixSatellites == null ? "satellites —" : "satellites " + lastFixSatellites)
                 + " · " + fix + " · samples " + sessionSampleCount);
         gpsStatusView.setTextColor(age > 30 ? AMBER : MUTED);
+
+        String state = trackingServiceRunning && service != null ? service.getGpsState() : "STOPPED";
+        String stateText = "GPS state · " + state;
+        long lostAge = -1L;
+        if (trackingServiceRunning && service != null && "LOST".equals(state)) {
+            lostAge = service.getGpsLostAgeSeconds();
+            String ago = lostAge < 60L ? lostAge + " s ago" : (lostAge / 60L) + " min ago";
+            Float lastAccuracy = service.getLastGpsAccuracyM();
+            stateText += " · GPS lost " + ago + ", last fix "
+                    + (lastAccuracy == null ? "±—" : String.format(Locale.US, "±%.1f m", lastAccuracy));
+        }
+        gpsStateView.setText(stateText);
+        int stateColor = "GOOD".equals(state) ? GREEN : "WEAK".equals(state) ? AMBER
+                : "LOST".equals(state) ? ERROR : "ESTIMATED".equals(state)
+                ? getColor(R.color.tw_lake_blue_text) : MUTED;
+        gpsStateView.setTextColor(stateColor);
+
+        String accuracy = lastFixAccuracy == null ? "" : String.format(Locale.US, "±%.0f m", lastFixAccuracy);
+        String compactGps;
+        if (!trackingServiceRunning) {
+            compactGps = "Stopped";
+        } else if ("LOST".equals(state)) {
+            String ago = lostAge < 0 ? "" : lostAge < 60L ? lostAge + " s ago" : (lostAge / 60L) + " min ago";
+            compactGps = ago.isEmpty() ? "Lost" : "Lost " + ago;
+        } else if ("GOOD".equals(state)) {
+            compactGps = "Good" + (accuracy.isEmpty() ? "" : " · " + accuracy)
+                    + (lastFixSatellites == null ? "" : " · " + lastFixSatellites + " sats");
+        } else if ("ESTIMATED".equals(state)) {
+            compactGps = "Estimated" + (accuracy.isEmpty() ? "" : " · " + accuracy);
+        } else if (trackingServiceRunning && ("WEAK".equals(state) || "POOR".equals(state) || "DEGRADED".equals(state))) {
+            compactGps = "Weak" + (accuracy.isEmpty() ? "" : " · " + accuracy);
+        } else {
+            compactGps = "Searching…";
+        }
+        gpsRow.value.setText(compactGps);
+        gpsRow.value.setTextColor(stateColor);
+        int gpsDot = !permission || !gpsOn ? ERROR
+                : !trackingServiceRunning ? getColor(R.color.tw_disabled_text)
+                : "LOST".equals(state) ? ERROR
+                : "GOOD".equals(state) && age >= 0 && age <= 30 ? GREEN
+                : "WEAK".equals(state) || "POOR".equals(state) || "DEGRADED".equals(state)
+                    || "ESTIMATED".equals(state) || age < 0 || age > 30 ? AMBER
+                : getColor(R.color.tw_disabled_text);
+        setStatusDot(gpsRow.dot, gpsDot);
+
+        int visible = service == null ? -1 : service.getSatellitesVisible();
+        int used = service == null ? -1 : service.getSatellitesUsed();
+        Float bestCn0 = service == null ? null : service.getBestSatelliteCn0DbHz();
+        String sky = "Sky: " + (visible < 0 ? "—" : visible) + " visible · "
+                + (used < 0 ? "—" : used) + " used · best signal "
+                + (bestCn0 == null ? "—" : String.format(Locale.US, "%.1f dB-Hz", bestCn0));
+        if (service != null && service.isNoFixAfter60Seconds()) {
+            sky += " · No fix yet, go to open sky, away from buildings and trees";
+        }
+        skyStatusView.setText(sky);
+        boolean noFixWarning = service != null && service.isNoFixAfter60Seconds();
+        skyStatusView.setTextColor(noFixWarning ? AMBER : MUTED);
+        skyRow.value.setText(visible < 0 || used < 0 ? "—" : visible + " visible · " + used + " used");
+        setStatusDot(skyRow.dot, noFixWarning ? AMBER : visible > 0 ? GREEN
+                : getColor(R.color.tw_disabled_text));
+        skyStatusRow.setVisibility(trackingServiceRunning ? View.VISIBLE : View.GONE);
     }
 
     private void updateGpsStatus(Location location, Integer satellites, long records) {
@@ -1528,6 +2066,12 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         try { adapterState = adapter == null ? "not supported" : adapter.isEnabled() ? "ON" : "OFF"; }
         catch (SecurityException denied) { adapterState = "permission denied"; }
         bluetoothStatusView.setText("Phone Bluetooth · " + adapterState);
+        bluetoothRow.value.setText("ON".equals(adapterState) ? "On"
+                : "not supported".equals(adapterState) ? "Not supported" : "Off");
+        bluetoothStatusView.setTextColor("permission denied".equals(adapterState) ? AMBER : MUTED);
+        setStatusDot(bluetoothRow.dot, "ON".equals(adapterState) ? GREEN
+                : "OFF".equals(adapterState) || "permission denied".equals(adapterState) ? AMBER
+                : getColor(R.color.tw_disabled_text));
     }
 
     private void refreshTransportDevices() {
@@ -1546,7 +2090,18 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 transportDeviceLabels.add(name + " · " + device.getAddress());
                 if (device.getAddress().equals(lastAddress)) selected = i;
             }
-            if (pairedBluetoothDevices.isEmpty()) transportDeviceLabels.add("No paired devices · pair ESP32_Tracker");
+            if (selected < 0 && !pairedBluetoothDevices.isEmpty()) {
+                selected = 0;
+                for (int i = 0; i < pairedBluetoothDevices.size(); i++) {
+                    if (isSupportedEsp32BluetoothName(safeBluetoothName(pairedBluetoothDevices.get(i)))) {
+                        selected = i;
+                        break;
+                    }
+                }
+            }
+            if (pairedBluetoothDevices.isEmpty()) {
+                transportDeviceLabels.add("No paired devices · pair " + ESP32_PAIRING_NAMES_HINT);
+            }
         } else if (type == TransportType.USB) {
             supportedUsbDevices.addAll(transportManager.getSupportedUsbDevices());
             for (int i = 0; i < supportedUsbDevices.size(); i++) {
@@ -1614,7 +2169,8 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 && (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
                 || checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED)) {
             new AlertDialog.Builder(this).setTitle("Bluetooth permission")
-                    .setMessage("Bluetooth permissions let Trailwatch list paired devices and connect to ESP32_Tracker. The app uses Classic Bluetooth SPP.")
+                    .setMessage("Bluetooth permissions let Trailwatch list paired devices and connect to "
+                            + ESP32_PAIRING_NAMES_HINT + ". The app uses Classic Bluetooth SPP.")
                     .setNegativeButton("Not now", null)
                     .setPositiveButton("Continue", (dialog, which) -> requestPermissions(new String[]{
                             Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN
@@ -1626,8 +2182,10 @@ public final class MainActivity extends Activity implements TransportManager.Lis
     }
 
     private void connectSelectedBluetooth() {
+        if (selectedDeviceIndex < 0) selectedDeviceIndex = deviceSpinner.getSelectedItemPosition();
         if (selectedDeviceIndex < 0 || selectedDeviceIndex >= pairedBluetoothDevices.size()) {
-            transportManager.reportError(TransportType.BLUETOOTH, "No paired device selected. Pair ESP32_Tracker in Bluetooth settings.");
+            transportManager.reportError(TransportType.BLUETOOTH,
+                    "No paired device selected. Pair " + ESP32_PAIRING_NAMES_HINT + " in Bluetooth settings.");
             return;
         }
         BluetoothDevice device = pairedBluetoothDevices.get(selectedDeviceIndex);
@@ -1663,6 +2221,11 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         }
     }
 
+    private boolean isSupportedEsp32BluetoothName(String name) {
+        return ESP32_BLUETOOTH_NAME.equalsIgnoreCase(name)
+                || TRAILHIKE_BLUETOOTH_NAME.equalsIgnoreCase(name);
+    }
+
     private String safeBluetoothName(BluetoothDevice device) {
         try {
             String name = device.getName();
@@ -1692,6 +2255,17 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             esp32LinkStatusView.setTextColor(state == ConnectionState.ERROR ? ERROR
                     : state == ConnectionState.CONNECTED ? GREEN
                     : state == ConnectionState.CONNECTING ? AMBER : MUTED);
+            String compactLink = state == ConnectionState.CONNECTED
+                    ? "Connected" + (deviceName == null || deviceName.isEmpty() ? "" : " · " + deviceName)
+                    : state == ConnectionState.CONNECTING ? "Connecting…"
+                    : state == ConnectionState.ERROR ? "Error" : "Disconnected";
+            esp32Row.value.setText(compactLink);
+            esp32Row.value.setTextColor(state == ConnectionState.CONNECTED ? GREEN
+                    : state == ConnectionState.ERROR ? ERROR
+                    : state == ConnectionState.CONNECTING ? AMBER : MUTED);
+            setStatusDot(esp32Row.dot, state == ConnectionState.CONNECTED ? GREEN
+                    : state == ConnectionState.ERROR ? ERROR
+                    : state == ConnectionState.CONNECTING ? AMBER : getColor(R.color.tw_disabled_text));
             updateTransportActionButton();
             updateConnectionStrip();
         });
@@ -1703,9 +2277,14 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void updateBatteryStatus() {
         if (batteryStatusView == null) return;
+        String batteryLevel = phoneBatteryPercent < 0 ? "—" : phoneBatteryPercent + "%";
+        String charging = phoneCharging ? "charging" : "not charging";
         String updated = batteryUpdatedAtMillis == 0 ? "not updated" : new java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(new java.util.Date(batteryUpdatedAtMillis));
-        batteryStatusView.setText("Battery · " + (phoneBatteryPercent < 0 ? "—" : phoneBatteryPercent + "%")
-                + " · " + (phoneCharging ? "charging" : "not charging") + " · updated " + updated);
+        batteryStatusView.setText("Battery · " + batteryLevel + " · " + charging + " · updated " + updated);
+        batteryRow.value.setText(batteryLevel + " · " + charging);
+        batteryRow.value.setTextColor(phoneBatteryPercent < 20 && phoneBatteryPercent >= 0 ? AMBER : MUTED);
+        setStatusDot(batteryRow.dot, phoneBatteryPercent < 0 ? getColor(R.color.tw_disabled_text)
+                : phoneBatteryPercent < 20 ? AMBER : GREEN);
     }
 
     private void updateBatteryFromStickyIntent() {
@@ -1727,10 +2306,56 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
         if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
         batteryOptimizationPromptShown = true;
+        String message;
+        if (isXiaomiDevice()) {
+            message = "On Xiaomi or POCO, open Trailwatch's Battery saver settings and choose No restrictions so background GPS tracking is less likely to be stopped.";
+        } else if (isTecnoDevice()) {
+            message = "On TECNO, open Trailwatch's battery settings and allow background activity so GPS tracking is less likely to be stopped.";
+        } else {
+            message = "Set Trailwatch to Unrestricted in battery settings so background GPS tracking is less likely to be stopped.";
+        }
         new AlertDialog.Builder(this).setTitle("Battery optimization")
-                .setMessage("Set Trailwatch to Unrestricted in battery settings so background GPS tracking is less likely to be stopped.")
-                .setPositiveButton("Open settings", (dialog, which) -> startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)))
+                .setMessage(message)
+                .setPositiveButton("Open settings", (dialog, which) -> openBatterySettings())
                 .setNegativeButton("Later", null).show();
+    }
+
+    private boolean isXiaomiDevice() {
+        String manufacturer = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER;
+        String brand = Build.BRAND == null ? "" : Build.BRAND;
+        return manufacturer.equalsIgnoreCase("Xiaomi")
+                || brand.equalsIgnoreCase("Xiaomi")
+                || brand.equalsIgnoreCase("Redmi")
+                || brand.equalsIgnoreCase("POCO");
+    }
+
+    private boolean isTecnoDevice() {
+        String manufacturer = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER;
+        String brand = Build.BRAND == null ? "" : Build.BRAND;
+        return manufacturer.equalsIgnoreCase("TECNO") || brand.equalsIgnoreCase("TECNO");
+    }
+
+    private void openBatterySettings() {
+        Intent appDetails = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName()));
+        boolean vendorSettings = isXiaomiDevice() || isTecnoDevice();
+        Intent intent = vendorSettings
+                ? appDetails
+                : new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+        try {
+            startActivity(intent);
+            if (isXiaomiDevice()) {
+                Toast.makeText(this, "Tap Battery saver, then choose No restrictions.", Toast.LENGTH_LONG).show();
+            } else if (isTecnoDevice()) {
+                Toast.makeText(this, "Open Battery settings and allow background activity. Wording varies by HiOS version.", Toast.LENGTH_LONG).show();
+            }
+        } catch (RuntimeException ignored) {
+            try {
+                startActivity(appDetails);
+            } catch (RuntimeException ignoredAgain) {
+                Toast.makeText(this, "Open Trailwatch in system settings", Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     @Override protected void onResume() {
@@ -1773,7 +2398,7 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         transportManager.autoConnectLastBluetooth();
         if (prefs.getBoolean("tracking_active", false)) {
             String nodeId = prefs.getString("node_id", "");
-            if (nodeId.matches("[A-Za-z0-9_-]{1,32}")) startTrackingService(nodeId);
+            if (nodeId.matches("[A-Za-z0-9_-]{1,16}")) startTrackingService(nodeId);
             else prefs.edit().putBoolean("tracking_active", false).apply();
         }
     }

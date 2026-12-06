@@ -164,7 +164,8 @@ public final class TransportManager {
             }
             BluetoothDevice device = adapter.getRemoteDevice(address);
             if (!getPairedBluetoothDevices().contains(device)) {
-                reportError(TransportType.BLUETOOTH, "Device is not paired; pair ESP32_Tracker in Bluetooth settings");
+                reportError(TransportType.BLUETOOTH,
+                        "Device is not paired; pair TrailHike (or ESP32_Tracker) in Bluetooth settings");
                 return;
             }
             preferences.edit().putString(PREF_LAST_BLUETOOTH_ADDRESS, address).apply();

@@ -5,7 +5,7 @@
     <dimen name="tw_space_4">16dp</dimen>
     <dimen name="tw_space_5">20dp</dimen>
     <dimen name="tw_space_6">24dp</dimen>
-    <dimen name="tw_radius_card">16dp</dimen>
+    <dimen name="tw_radius_card">14dp</dimen>
     <dimen name="tw_radius_strip">12dp</dimen>
     <dimen name="tw_radius_mode">24dp</dimen>
     <dimen name="tw_target_min">48dp</dimen>

@@ -1,0 +1,21 @@
+<resources>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">@color/tw_primary</item>
+        <item name="android:statusBarColor">@color/tw_bg</item>
+        <item name="android:navigationBarColor">@color/tw_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowBackground">@color/tw_bg</item>
+        <item name="android:alertDialogTheme">@style/TrailwatchAlertDialog</item>
+    </style>
+    <style name="TrailwatchAlertDialog" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">@color/tw_primary</item>
+        <item name="android:colorBackground">@color/tw_surface</item>
+        <item name="android:textColorPrimary">@color/tw_text_primary</item>
+        <item name="android:textColorSecondary">@color/tw_text_secondary</item>
+        <item name="android:windowBackground">@drawable/tw_dialog_background</item>
+    </style>
+</resources>

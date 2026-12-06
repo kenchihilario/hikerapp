@@ -22,7 +22,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     private static final long HEARTBEAT_PERIOD_SECONDS = 4L;
     private static final String TAG = "Esp32LineTransport";
 
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile Handler mainHandler;
     private final ExecutorService connector = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "esp32-connect");
         thread.setDaemon(true);
@@ -45,8 +45,28 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     private volatile Thread readerThread;
     private ScheduledFuture<?> heartbeatTask;
     private ScheduledFuture<?> reconnectTask;
+    private static final long MAX_EMERGENCY_OBSERVATION_AGE_MS = 30_000L;
+    private volatile GpsSample lastValidObservation;
+    private volatile long lastValidObservationTimeMs;
 
     protected AbstractLineEsp32Transport() { }
+
+    private Handler mainHandler() {
+        Handler current = mainHandler;
+        if (current == null) {
+            synchronized (this) {
+                current = mainHandler;
+                if (current == null) {
+                    current = new Handler(Looper.getMainLooper());
+                    mainHandler = current;
+                }
+            }
+        }
+        return current;
+    }
+
+    /** Clock seam for deterministic tests of the emergency observation age limit. */
+    protected long currentTimeMillis() { return System.currentTimeMillis(); }
 
     /** Opens the physical transport; called from a background connection thread. */
     protected abstract void openPhysical() throws IOException;
@@ -64,14 +84,42 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     @Override public final boolean isConnected() { return state == ConnectionState.CONNECTED; }
 
-    @Override public boolean supportsPayloadTransfer() { return false; }
+    @Override public boolean supportsPayloadTransfer() { return true; }
 
     @Override public final boolean sendGpsObservation(GpsSample sample, HikerFlags flags) {
-        return false;
+        if (!isConnected() || sample == null) return false;
+        String line = buildGpsLine(sample, flags);
+        if (line == null) return false;
+        lastValidObservationTimeMs = currentTimeMillis();
+        lastValidObservation = sample;
+        return writePayloadLine(line);
     }
 
+    /** Writes the latest valid GPS position with the emergency flag supplied by the service. */
     @Override public final boolean sendEmergency(HikerFlags flags) {
-        return false;
+        GpsSample sample = lastValidObservation;
+        long observationAgeMs = currentTimeMillis() - lastValidObservationTimeMs;
+        if (!isConnected() || sample == null || observationAgeMs < 0
+                || observationAgeMs > MAX_EMERGENCY_OBSERVATION_AGE_MS) return false;
+        String line = buildGpsLine(sample, flags);
+        return line != null && writePayloadLine(line);
+    }
+
+    private static String buildGpsLine(GpsSample sample, HikerFlags flags) {
+        return Esp32LineProtocol.buildGpsLine(sample.nodeId, sample.latitude, sample.longitude,
+                sample.accuracyMeters, sample.satellitesUsed, sample.phoneBatteryPercent,
+                sample.quality, flags);
+    }
+
+    private boolean writePayloadLine(String line) {
+        long token = generation.get();
+        try {
+            writeLine(line);
+            return true;
+        } catch (IOException e) {
+            connectionLost(token, "write failed: " + safeMessage(e));
+            return false;
+        }
     }
 
     /** Starts the physical connection attempt off the main thread. */
@@ -88,6 +136,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     protected final void startConnectionAttempt() {
         if (userDisconnected) return;
+        clearLastValidObservation();
         cancelReconnect();
         setState(ConnectionState.CONNECTING, "Opening " + getDeviceName());
         connector.execute(this::connectAndHandshake);
@@ -121,7 +170,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
             heartbeatWaitingForPong = false;
             nextReconnectDelaySeconds = 1L;
             setState(ConnectionState.CONNECTED,
-                    "PING/PONG verified · application payload commands are not defined");
+                    "PING/PONG verified · GPS/SOS lines are handed to the ESP32 · base delivery not confirmed");
             startHeartbeat(token);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -159,18 +208,29 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     }
 
     private void processLine(String line) {
-        if (!PONG.equals(line)) {
-            // No other firmware line commands are defined by the supplied sketch.
+        if (PONG.equals(line)) {
+            CountDownLatch latch = handshakeLatch;
+            if (latch != null) {
+                latch.countDown();
+                return;
+            }
+            if (state == ConnectionState.CONNECTED) {
+                heartbeatWaitingForPong = false;
+                missedHeartbeats = 0;
+            }
             return;
         }
-        CountDownLatch latch = handshakeLatch;
-        if (latch != null) {
-            latch.countDown();
+
+        HikerDownlink downlink = Esp32LineProtocol.parseDownlinkLine(line);
+        if (downlink == null) {
+            Log.w(TAG, "Ignoring malformed downlink line");
             return;
         }
-        if (state == ConnectionState.CONNECTED) {
-            heartbeatWaitingForPong = false;
-            missedHeartbeats = 0;
+        Listener current = listener;
+        if (current != null) {
+            mainHandler().post(() -> {
+                if (listener == current) current.onDownlink(downlink);
+            });
         }
     }
 
@@ -214,6 +274,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     private void connectionLost(long token, String message) {
         if (generation.get() != token || state != ConnectionState.CONNECTED || userDisconnected) return;
+        clearLastValidObservation();
         generation.incrementAndGet();
         if (heartbeatTask != null) heartbeatTask.cancel(false);
         heartbeatWaitingForPong = false;
@@ -222,8 +283,13 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         setState(ConnectionState.DISCONNECTED, message);
         long delay = nextReconnectDelaySeconds;
         nextReconnectDelaySeconds = Math.min(30L, nextReconnectDelaySeconds * 2L);
-        Log.w(TAG, getDeviceName() + " disconnected; retrying in " + delay + "s: " + message);
+        logReconnectScheduled(message, delay);
         reconnectTask = scheduler.schedule(this::startConnectionAttempt, delay, TimeUnit.SECONDS);
+    }
+
+    /** Logs an automatic reconnect; overridable so local JVM tests avoid Android logging APIs. */
+    protected void logReconnectScheduled(String message, long delaySeconds) {
+        Log.w(TAG, getDeviceName() + " disconnected; retrying in " + delaySeconds + "s: " + message);
     }
 
     protected final void reportConnectionError(String message) {
@@ -235,6 +301,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     @Override public void disconnect() {
         boolean notify = state != ConnectionState.DISCONNECTED;
+        clearLastValidObservation();
         userDisconnected = true;
         generation.incrementAndGet();
         cancelReconnect();
@@ -244,6 +311,12 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         setState(ConnectionState.DISCONNECTED, "Disconnected by user", notify);
         connector.shutdownNow();
         scheduler.shutdownNow();
+    }
+
+    /** Clears the remembered GPS position so it cannot be reused after a link transition. */
+    private void clearLastValidObservation() {
+        lastValidObservation = null;
+        lastValidObservationTimeMs = 0L;
     }
 
     /** Called after the user disconnects, for receiver cleanup in concrete transports. */
@@ -264,7 +337,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         if (!notify || old == value && value == ConnectionState.DISCONNECTED) return;
         Listener current = listener;
         if (current == null) return;
-        mainHandler.post(() -> {
+        mainHandler().post(() -> {
             if (listener != current) return;
             current.onStateChanged(value, message);
             if (value == ConnectionState.CONNECTED) current.onConnected();
