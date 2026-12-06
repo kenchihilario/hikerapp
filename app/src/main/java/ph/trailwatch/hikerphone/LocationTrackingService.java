@@ -561,7 +561,7 @@ public final class LocationTrackingService extends Service {
     private static boolean isGoodGpsFix(Location location) {
         if (location == null || !location.hasAccuracy() || !Float.isFinite(location.getAccuracy())
                 || location.getAccuracy() > 25f) return false;
-        long age = System.currentTimeMillis() - location.getTime();
+        long age = GpsSample.fixAgeMs(location);
         boolean mock = Build.VERSION.SDK_INT >= 31 ? location.isMock() : location.isFromMockProvider();
         return age >= 0L && age <= 10_000L && !mock;
     }

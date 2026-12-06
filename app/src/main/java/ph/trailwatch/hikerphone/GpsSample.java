@@ -38,6 +38,14 @@ public final class GpsSample {
     public final boolean filteredHeld;
     public final String filteredQuality;
 
+    public static long fixAgeMs(Location location) {
+        long nanos = location.getElapsedRealtimeNanos();
+        if (nanos > 0L) {
+            return (android.os.SystemClock.elapsedRealtimeNanos() - nanos) / 1_000_000L;
+        }
+        return System.currentTimeMillis() - location.getTime();
+    }
+
     public GpsSample(String nodeId, Location location, Integer satellitesUsed, Integer batteryPercent, HikerFlags flags) {
         this(nodeId, location, satellitesUsed, batteryPercent, flags, null);
     }
@@ -87,8 +95,7 @@ public final class GpsSample {
         this.estimatedLatitude = estimated ? location.getLatitude() : null;
         this.estimatedLongitude = estimated ? location.getLongitude() : null;
         this.estimatedAccuracyM = estimated && location.hasAccuracy() ? location.getAccuracy() : null;
-        long ageMillis = System.currentTimeMillis() - location.getTime();
-        this.stale = ageMillis > 10_000L;
+        this.stale = fixAgeMs(location) > 10_000L;
         this.mock = Build.VERSION.SDK_INT >= 31 ? location.isMock() : location.isFromMockProvider();
         Float sampleAccuracy = estimated ? estimatedAccuracyM : accuracyMeters;
         if (stale || mock || sampleAccuracy == null || !Float.isFinite(sampleAccuracy)
@@ -113,7 +120,7 @@ public final class GpsSample {
 
     public boolean qualifiesAsInitialFix() {
         return !stale && !mock && accuracyMeters != null && Float.isFinite(accuracyMeters)
-                && accuracyMeters < 50f;
+                && accuracyMeters <= 500f;
     }
 
     public JSONObject toJson() throws JSONException {

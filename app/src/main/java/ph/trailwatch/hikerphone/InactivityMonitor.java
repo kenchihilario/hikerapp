@@ -79,8 +79,8 @@ public final class InactivityMonitor {
         if (location == null || !location.hasAccuracy()) return false;
         float accuracy = location.getAccuracy();
         if (!Float.isFinite(accuracy) || accuracy < 0f || accuracy > 50f) return false;
-        long ageMillis = System.currentTimeMillis() - location.getTime();
-        if (ageMillis < 0L || ageMillis > 10_000L) return false;
+        long ageMillis = GpsSample.fixAgeMs(location);
+        if (ageMillis < -2_000L || ageMillis > 10_000L) return false;
         return android.os.Build.VERSION.SDK_INT >= 31
                 ? !location.isMock() : !location.isFromMockProvider();
     }

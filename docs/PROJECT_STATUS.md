@@ -2,6 +2,13 @@
 
 ## Update 2026-12-06
 
+### Home screen polish
+
+- The status card now uses compact rows with colored dots and a collapsed Details section. It includes a Location settings shortcut, GPS and connection summaries, and a Sky row while tracking.
+- The dock footer and connected-link warning are shorter. An invalid Node ID shows helper text; tapping the visually disabled Track button scrolls to and focuses the Node ID field.
+- `assembleDebug` and `testDebugUnitTest` passed. `clean installDebug` passed and installed on `M2101K6G` (Android 11).
+- The app was installed but not launched for a visual check. Git showed a clean working tree at `35d0248` (`light mode and made it better`); that commit includes the UI and theme files.
+
 - **Committed fixes:** Commit `3238fde` syncs service TEST/LIVE mode on bind, limits UI node IDs to 1–16 characters, updates the node hint and LIVE handoff wording, and adds six emergency-observation-age tests using a `currentTimeMillis()` test seam.
 - **Build and tests:** `assembleDebug` and `testDebugUnitTest` passed today. Gradle reported deprecated API/features and a Gradle 10 compatibility warning.
 - **Protocol:** The supplied phone-to-ESP32 line is `GPS,node,lat,lon,accuracy_m,satellites,battery_pct,quality,flags` (eight commas, printable ASCII, under 120 characters). A successful write is not delivery; only a base `D` reply confirms. Firmware source is not in this repository, so firmware conformance is **NOT VERIFIED**. The app line builder currently has a stricter 100-character limit including the newline.
