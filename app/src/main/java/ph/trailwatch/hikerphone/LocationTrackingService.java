@@ -79,6 +79,7 @@ public final class LocationTrackingService extends Service {
     private final GpsSmoother gpsSmoother = new GpsSmoother();
     private TransportManager transportManager;
     private boolean active;
+    private android.os.PowerManager.WakeLock trackingWakeLock;
     private boolean batteryReceiverRegistered;
     private Integer currentBatteryPercent;
     private long recordCount;
@@ -402,7 +403,17 @@ public final class LocationTrackingService extends Service {
         if (!enabled && isTransportSimulated()) transportManager.disconnect();
     }
 
+    public void setKeepCpuAwake(boolean enabled) {
+        getSharedPreferences("hiker", MODE_PRIVATE).edit().putBoolean("keep_cpu_awake", enabled).apply();
+        if (enabled) {
+            if (active && (trackingWakeLock == null || !trackingWakeLock.isHeld())) acquireTrackingWakeLock();
+        } else {
+            releaseTrackingWakeLock();
+        }
+    }
+
     public void stopTracking() {
+        releaseTrackingWakeLock();
         if (isTransportSimulated()) transportManager.disconnect();
         writeSessionSummary(SystemClock.elapsedRealtime());
         removeLocationCallbacks();
@@ -454,10 +465,11 @@ public final class LocationTrackingService extends Service {
                 };
                 locationManager.registerGnssStatusCallback(gnssCallback, new Handler(Looper.getMainLooper()));
             }
-            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locationListener, Looper.getMainLooper());
+            locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5000L, 0f, locationListener, Looper.getMainLooper());
             trackingStartedAtMillis = System.currentTimeMillis();
             lastGpsFixTimeMillis = 0L;
             active = true;
+            if (preferences.getBoolean("keep_cpu_awake", true)) acquireTrackingWakeLock();
             trackingStartedElapsedMs = SystemClock.elapsedRealtime();
             initializeSessionState(trackingStartedElapsedMs);
             writeSessionHeader(preferences, stillnessMinutes, responseSeconds, threshold);
@@ -856,6 +868,7 @@ public final class LocationTrackingService extends Service {
     }
 
     private void failTracking(String message) {
+        releaseTrackingWakeLock();
         writeSessionSummary(SystemClock.elapsedRealtime());
         removeLocationCallbacks();
         mainHandler.removeCallbacks(inactivityTicker);
@@ -867,6 +880,22 @@ public final class LocationTrackingService extends Service {
         if (listener != null) listener.onStatus(message, false);
         stopForegroundCompat();
         stopSelf();
+    }
+
+    private void acquireTrackingWakeLock() {
+        if (trackingWakeLock != null && trackingWakeLock.isHeld()) return;
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        if (pm == null) return;
+        trackingWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "trailwatch:gps");
+        trackingWakeLock.setReferenceCounted(false);
+        trackingWakeLock.acquire(24 * 60 * 60 * 1000L);
+    }
+
+    private void releaseTrackingWakeLock() {
+        if (trackingWakeLock != null) {
+            if (trackingWakeLock.isHeld()) trackingWakeLock.release();
+            trackingWakeLock = null;
+        }
     }
 
     private void removeLocationCallbacks() {
@@ -935,6 +964,7 @@ public final class LocationTrackingService extends Service {
 
     @Override public void onDestroy() {
         if (active) stopTracking();
+        releaseTrackingWakeLock();
         if (batteryReceiverRegistered) {
             try { unregisterReceiver(batteryReceiver); } catch (IllegalArgumentException ignored) { }
         }
