@@ -49,6 +49,7 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.text.Editable;
@@ -548,6 +549,20 @@ public final class MainActivity extends Activity implements TransportManager.Lis
                 ? Float.toString(prefs.getFloat("movement_threshold_meters", 0f)) : "");
         inactivityCard.addView(inactivityLabel);
         inactivityCard.addView(movementThresholdField);
+        Switch keepCpuAwakeSwitch = new Switch(this);
+        keepCpuAwakeSwitch.setText("Keep CPU awake while tracking");
+        keepCpuAwakeSwitch.setTextColor(TEXT);
+        keepCpuAwakeSwitch.setTextSize(14);
+        keepCpuAwakeSwitch.setChecked(prefs.getBoolean("keep_cpu_awake", true));
+        keepCpuAwakeSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
+            prefs.edit().putBoolean("keep_cpu_awake", checked).apply();
+            if (service != null) service.setKeepCpuAwake(checked);
+        });
+        inactivityCard.addView(keepCpuAwakeSwitch, params(-1, -2));
+        TextView keepCpuAwakeHint = text("On: steadier GPS and Bluetooth with the screen off, uses more battery. Off: saves battery, but some phones may pause tracking.", 12, MUTED, false);
+        LinearLayout.LayoutParams keepCpuAwakeHintLp = params(-1, -2);
+        keepCpuAwakeHintLp.topMargin = dp(2);
+        inactivityCard.addView(keepCpuAwakeHint, keepCpuAwakeHintLp);
         TextView stillnessLabel = label("MINUTES BEFORE ARE YOU OK?");
         inactivityStillnessField = field("30", false);
         inactivityStillnessField.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
@@ -1162,7 +1177,8 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         if (!saveInactivitySettings()) return;
         prefs.edit().putString("node_id", nodeId).apply();
         requestedStart = true;
-        showPreTrackingChecklist(() -> requestForegroundLocationWithExplanation());
+        maybePromptBatteryOptimization(() -> showPreTrackingChecklist(
+                () -> requestForegroundLocationWithExplanation()));
     }
 
     private void showPreTrackingChecklist(Runnable onContinue) {
@@ -1427,6 +1443,12 @@ public final class MainActivity extends Activity implements TransportManager.Lis
 
     private void updateGpsPositionDisplay() {
         if (!trackingServiceRunning || gpsView == null) return;
+        if (stateView != null && "Waiting for GPS fix…".contentEquals(stateView.getText())
+                && service != null && service.isNoFixAfter60Seconds()) {
+            gpsView.setText(waitingForGpsDetail());
+            gpsView.setTextColor(MUTED);
+            return;
+        }
         long now = System.currentTimeMillis();
         long gpsReference = Math.max(lastFixTimeMillis, trackingStartedAtMillis);
         boolean gpsMissing = gpsReference > 0L && now - gpsReference >= 20_000L;
@@ -1547,9 +1569,19 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         updateModeDisplay();
     }
 
+    private String waitingForGpsDetail() {
+        if (service != null && service.isNoFixAfter60Seconds()) {
+            int visible = Math.max(0, service.getSatellitesVisible());
+            int used = Math.max(0, service.getSatellitesUsed());
+            return "No GPS fix yet · " + visible + " satellites visible, " + used
+                    + " used. Phone GPS needs open sky and does not work indoors. Go outside and wait 3-5 minutes.";
+        }
+        return "Move to open sky. Records start at first fix.";
+    }
+
     private void showLoadingState() {
         stateView.setText("Waiting for GPS fix…");
-        gpsView.setText("Move to open sky. Records start at first fix.");
+        gpsView.setText(waitingForGpsDetail());
         gpsView.setTextColor(MUTED);
         gpsSpinner.setVisibility(View.VISIBLE);
         skeletonLong.setVisibility(View.VISIBLE);
@@ -2301,23 +2333,30 @@ public final class MainActivity extends Activity implements TransportManager.Lis
         updatePermissionStatus();
     }
 
-    private void maybePromptBatteryOptimization() {
-        if (batteryOptimizationPromptShown || Build.VERSION.SDK_INT < 23) return;
-        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
-        if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
-        batteryOptimizationPromptShown = true;
-        String message;
-        if (isXiaomiDevice()) {
-            message = "On Xiaomi or POCO, open Trailwatch's Battery saver settings and choose No restrictions so background GPS tracking is less likely to be stopped.";
-        } else if (isTecnoDevice()) {
-            message = "On TECNO, open Trailwatch's battery settings and allow background activity so GPS tracking is less likely to be stopped.";
-        } else {
-            message = "Set Trailwatch to Unrestricted in battery settings so background GPS tracking is less likely to be stopped.";
+    private void maybePromptBatteryOptimization(Runnable continueTracking) {
+        if (batteryOptimizationPromptShown || Build.VERSION.SDK_INT < 23) {
+            continueTracking.run();
+            return;
         }
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            continueTracking.run();
+            return;
+        }
+        batteryOptimizationPromptShown = true;
         new AlertDialog.Builder(this).setTitle("Battery optimization")
-                .setMessage(message)
-                .setPositiveButton("Open settings", (dialog, which) -> openBatterySettings())
-                .setNegativeButton("Later", null).show();
+                .setMessage("To keep GPS running with the screen off, set Trailwatch to 'No restrictions' / 'Don't optimize' in battery settings.")
+                .setPositiveButton("Open settings", (dialog, which) -> {
+                    continueTracking.run();
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (RuntimeException ignored) {
+                        Toast.makeText(this, "Open Trailwatch in battery settings", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Later", (dialog, which) -> continueTracking.run())
+                .setOnCancelListener(dialog -> continueTracking.run())
+                .show();
     }
 
     private boolean isXiaomiDevice() {
@@ -2372,7 +2411,6 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             registerReceiver(bluetoothStateReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
             bluetoothReceiverRegistered = true;
         }
-        maybePromptBatteryOptimization();
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
             android.bluetooth.BluetoothAdapter adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
             if (adapter != null && !adapter.isEnabled()) new AlertDialog.Builder(this).setTitle("Turn on Bluetooth").setMessage("Bluetooth can connect to the ESP32 board; GPS-only tracking remains available.")
