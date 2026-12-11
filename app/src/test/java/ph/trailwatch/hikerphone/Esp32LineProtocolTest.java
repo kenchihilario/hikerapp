@@ -5,6 +5,7 @@ import org.junit.Test;
 import java.util.Locale;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -108,6 +109,36 @@ public final class Esp32LineProtocolTest {
         assertNull(Esp32LineProtocol.parseDownlinkLine("D,H1,-1,ACK"));
         assertNull(Esp32LineProtocol.parseDownlinkLine("D,H1,1,UNKNOWN"));
         assertNull(Esp32LineProtocol.parseDownlinkLine("D,H1,1,ACK "));
+    }
+
+    @Test public void recognizesBoardDebugLinesAfterTrimming() {
+        assertTrue(Esp32LineProtocol.isBoardDebugLine("# hiker alive"));
+        assertTrue(Esp32LineProtocol.isBoardDebugLine("#x"));
+        assertTrue(Esp32LineProtocol.isBoardDebugLine("  # indented"));
+        assertFalse(Esp32LineProtocol.isBoardDebugLine("TX,5"));
+        assertFalse(Esp32LineProtocol.isBoardDebugLine("D,N1,5,ACK"));
+        assertFalse(Esp32LineProtocol.isBoardDebugLine("PONG"));
+        assertFalse(Esp32LineProtocol.isBoardDebugLine(""));
+        assertFalse(Esp32LineProtocol.isBoardDebugLine(null));
+    }
+
+    @Test public void parsesValidTxSequences() {
+        assertEquals(Integer.valueOf(0), Esp32LineProtocol.parseTxSequence("TX,0"));
+        assertEquals(Integer.valueOf(65_535), Esp32LineProtocol.parseTxSequence("TX,65535"));
+    }
+
+    @Test public void malformedTxLinesReturnNull() {
+        assertNull(Esp32LineProtocol.parseTxSequence(null));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,+1"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,-1"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,65536"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,1,extra"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX, 1"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,1 "));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,１"));
+        assertNull(Esp32LineProtocol.parseTxSequence("TX,1" + (char) 1));
     }
 
     private static void assertDownlink(String line, HikerDownlink.Type type, long sequence) {

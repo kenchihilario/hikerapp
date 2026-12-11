@@ -523,6 +523,19 @@ public final class MainActivity extends Activity implements TransportManager.Lis
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { selectedDeviceIndex = -1; }
         });
+        Switch checkpointInUseSwitch = new Switch(this);
+        checkpointInUseSwitch.setText("Checkpoint in use");
+        checkpointInUseSwitch.setTextColor(TEXT);
+        checkpointInUseSwitch.setTextSize(14);
+        checkpointInUseSwitch.setChecked(transportManager.isCheckpointInUse());
+        checkpointInUseSwitch.setOnCheckedChangeListener((buttonView, checked) ->
+                transportManager.setCheckpointInUse(checked));
+        linkCard.addView(checkpointInUseSwitch, params(-1, -2));
+        TextView checkpointUseHint = text("Turn ON if a checkpoint relays your uplinks.", 12, MUTED, false);
+        linkCard.addView(checkpointUseHint, params(-1, -2));
+        TextView checkpointTimeoutHint = text(
+                "On: 4 s relayed reply window. Off: 2 s direct reply window.", 12, MUTED, false);
+        linkCard.addView(checkpointTimeoutHint, params(-1, -2));
         LinearLayout transportButtons = new LinearLayout(this);
         transportButtons.setOrientation(LinearLayout.HORIZONTAL);
         pairDeviceButton = button("Pair device", R.drawable.tw_button_ghost);

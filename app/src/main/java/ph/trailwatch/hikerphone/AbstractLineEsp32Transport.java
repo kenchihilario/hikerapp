@@ -48,8 +48,20 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
     private static final long MAX_EMERGENCY_OBSERVATION_AGE_MS = 30_000L;
     private volatile GpsSample lastValidObservation;
     private volatile long lastValidObservationTimeMs;
+    private volatile boolean checkpointInUse;
+    private final ReplySlotTracker replySlotTracker;
 
-    protected AbstractLineEsp32Transport() { }
+    protected AbstractLineEsp32Transport() {
+        replySlotTracker = new ReplySlotTracker(System::currentTimeMillis,
+                (task, delayMillis) -> {
+                    ScheduledFuture<?> future = scheduler.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
+                    return () -> future.cancel(false);
+                }, this::dispatchReplySlotClosed);
+    }
+
+    public final void setCheckpointInUse(boolean enabled) {
+        checkpointInUse = enabled;
+    }
 
     private Handler mainHandler() {
         Handler current = mainHandler;
@@ -64,6 +76,9 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         }
         return current;
     }
+
+    /** Dispatch hook for JVM tests; production work remains serialized on Android's main thread. */
+    protected void postToMainThread(Runnable task) { mainHandler().post(task); }
 
     /** Clock seam for deterministic tests of the emergency observation age limit. */
     protected long currentTimeMillis() { return System.currentTimeMillis(); }
@@ -136,10 +151,16 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     protected final void startConnectionAttempt() {
         if (userDisconnected) return;
+        replySlotTracker.cancelAll();
         clearLastValidObservation();
         cancelReconnect();
+        logInfo(getDeviceName() + " reconnect attempt starting");
         setState(ConnectionState.CONNECTING, "Opening " + getDeviceName());
-        connector.execute(this::connectAndHandshake);
+        try {
+            connector.execute(this::connectAndHandshake);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            logWarning(getDeviceName() + " reconnect attempt skipped because the transport is shutting down");
+        }
     }
 
     private void connectAndHandshake() {
@@ -169,6 +190,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
             missedHeartbeats = 0;
             heartbeatWaitingForPong = false;
             nextReconnectDelaySeconds = 1L;
+            logInfo(getDeviceName() + " connected: PING/PONG handshake verified");
             setState(ConnectionState.CONNECTED,
                     "PING/PONG verified · GPS/SOS lines are handed to the ESP32 · base delivery not confirmed");
             startHeartbeat(token);
@@ -195,7 +217,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
                     char value = (char) (buffer[i] & 0xff);
                     if (value == '\r') continue;
                     if (value == '\n') {
-                        processLine(line.toString().trim());
+                        processLine(line.toString());
                         line.setLength(0);
                     } else {
                         line.append(value);
@@ -203,11 +225,21 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
                 }
             }
         } catch (IOException | RuntimeException e) {
-            if (!userDisconnected) connectionLost(token, safeMessage(e));
+            if (userDisconnected || generation.get() != token) return;
+            String reason = safeMessage(e);
+            logWarning(getDeviceName() + " reader stopped: " + reason);
+            CountDownLatch latch = handshakeLatch;
+            if (state == ConnectionState.CONNECTING && latch != null) {
+                failConnect(token, reason);
+                latch.countDown();
+            } else {
+                connectionLost(token, reason);
+            }
         }
     }
 
-    private void processLine(String line) {
+    private void processLine(String rawLine) {
+        String line = rawLine.trim();
         if (PONG.equals(line)) {
             CountDownLatch latch = handshakeLatch;
             if (latch != null) {
@@ -221,17 +253,41 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
             return;
         }
 
+        if (Esp32LineProtocol.isBoardDebugLine(rawLine)) return;
+
+        if (line.startsWith("TX")) {
+            Integer sequence = Esp32LineProtocol.parseTxSequence(rawLine);
+            if (sequence == null) {
+                logWarning("Ignoring malformed TX line");
+            } else if (state == ConnectionState.CONNECTED) {
+                // The relay path is unknown at TX time, so the window comes from the user's "Checkpoint in use" toggle (2 s direct, 4 s relayed).
+                replySlotTracker.onTx(sequence, checkpointInUse);
+            }
+            return;
+        }
+
         HikerDownlink downlink = Esp32LineProtocol.parseDownlinkLine(line);
         if (downlink == null) {
-            Log.w(TAG, "Ignoring malformed downlink line");
+            logWarning("Ignoring malformed downlink line");
             return;
+        }
+        if (downlink.sequenceNumberAnswered != null) {
+            replySlotTracker.onDownlinkSequence(downlink.sequenceNumberAnswered.intValue());
         }
         Listener current = listener;
         if (current != null) {
-            mainHandler().post(() -> {
+            postToMainThread(() -> {
                 if (listener == current) current.onDownlink(downlink);
             });
         }
+    }
+
+    private void dispatchReplySlotClosed(boolean received) {
+        Listener current = listener;
+        if (current == null) return;
+        postToMainThread(() -> {
+            if (listener == current) current.onReplySlotClosed(received);
+        });
     }
 
     private void startHeartbeat(long token) {
@@ -262,9 +318,16 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     private void failConnect(long token, String message) {
         if (generation.get() != token || userDisconnected) return;
-        Log.e(TAG, getDeviceName() + " connection failed: " + message);
+        logError(getDeviceName() + " connection attempt failed: " + message);
+        replySlotTracker.cancelAll();
+        clearLastValidObservation();
+        generation.incrementAndGet();
+        if (heartbeatTask != null) heartbeatTask.cancel(false);
+        heartbeatWaitingForPong = false;
+        missedHeartbeats = 0;
         closePhysical();
-        setState(ConnectionState.ERROR, message);
+        setState(ConnectionState.DISCONNECTED, message);
+        scheduleReconnect(message);
     }
 
     /** Called by a physical disconnect broadcast or a heartbeat failure. */
@@ -274,6 +337,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     private void connectionLost(long token, String message) {
         if (generation.get() != token || state != ConnectionState.CONNECTED || userDisconnected) return;
+        replySlotTracker.cancelAll();
         clearLastValidObservation();
         generation.incrementAndGet();
         if (heartbeatTask != null) heartbeatTask.cancel(false);
@@ -281,16 +345,32 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         missedHeartbeats = 0;
         closePhysical();
         setState(ConnectionState.DISCONNECTED, message);
+        scheduleReconnect(message);
+    }
+
+    private void scheduleReconnect(String reason) {
+        if (userDisconnected) return;
+        cancelReconnect();
         long delay = nextReconnectDelaySeconds;
         nextReconnectDelaySeconds = Math.min(30L, nextReconnectDelaySeconds * 2L);
-        logReconnectScheduled(message, delay);
-        reconnectTask = scheduler.schedule(this::startConnectionAttempt, delay, TimeUnit.SECONDS);
+        logReconnectScheduled(reason, delay);
+        try {
+            reconnectTask = scheduler.schedule(this::startConnectionAttempt, delay, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            logWarning(getDeviceName() + " reconnect not scheduled because the transport is shutting down", stopped);
+        }
     }
 
     /** Logs an automatic reconnect; overridable so local JVM tests avoid Android logging APIs. */
     protected void logReconnectScheduled(String message, long delaySeconds) {
-        Log.w(TAG, getDeviceName() + " disconnected; retrying in " + delaySeconds + "s: " + message);
+        logWarning(getDeviceName() + " disconnected; retrying in " + delaySeconds + "s: " + message);
     }
+
+    /** Logging hooks let local JVM transport tests avoid Android's unmocked Log methods. */
+    protected void logInfo(String message) { Log.i(TAG, message); }
+    protected void logWarning(String message) { Log.w(TAG, message); }
+    protected void logWarning(String message, Throwable error) { Log.w(TAG, message, error); }
+    protected void logError(String message) { Log.e(TAG, message); }
 
     protected final void reportConnectionError(String message) {
         userDisconnected = false;
@@ -301,6 +381,8 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
 
     @Override public void disconnect() {
         boolean notify = state != ConnectionState.DISCONNECTED;
+        logInfo(getDeviceName() + " user disconnect requested");
+        replySlotTracker.cancelAll();
         clearLastValidObservation();
         userDisconnected = true;
         generation.incrementAndGet();
@@ -337,7 +419,7 @@ public abstract class AbstractLineEsp32Transport implements Esp32Transport {
         if (!notify || old == value && value == ConnectionState.DISCONNECTED) return;
         Listener current = listener;
         if (current == null) return;
-        mainHandler().post(() -> {
+        postToMainThread(() -> {
             if (listener != current) return;
             current.onStateChanged(value, message);
             if (value == ConnectionState.CONNECTED) current.onConnected();

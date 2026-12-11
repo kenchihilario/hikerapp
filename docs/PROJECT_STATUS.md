@@ -13,7 +13,8 @@
 - **Build and tests:** `assembleDebug` and `testDebugUnitTest` passed today. Gradle reported deprecated API/features and a Gradle 10 compatibility warning.
 - **Protocol:** The supplied phone-to-ESP32 line is `GPS,node,lat,lon,accuracy_m,satellites,battery_pct,quality,flags` (eight commas, printable ASCII, under 120 characters). A successful write is not delivery; only a base `D` reply confirms. Firmware source is not in this repository, so firmware conformance is **NOT VERIFIED**. The app line builder currently has a stricter 100-character limit including the newline.
 - **Node ID:** The app preserves the entered case after trimming; it must match the dashboard `hiker node_id` exactly and case-sensitively. DEMO H1/H2 and reported LIVE N1/N2 are **NOT VERIFIED** in this repository; N1/N2 were operator-observed. The app defaults to TEST. The claim that LIVE dashboard sessions reject TEST packets with HTTP 422 is **NOT VERIFIED** here. Match app mode to session type.
-- **Hardware test:** App + hiker + base + bridge on COM6: **NOT RUN**.
+- **Reply slots:** Each board `TX,<sequence>` announcement opens a 4-second app reply window for the SF10 profile; board debug lines beginning with `#` are ignored. Older firmware without TX opens no slots and retains prior behavior.
+- **Hardware test:** App + hiker + base + bridge on COM6: **NOT RUN**. Real board TX lines, missed-reply behavior over Bluetooth/USB, SF10 radio timing, and end-to-end hardware behavior are **NOT VERIFIED**.
 
 ### Known limitations
 

@@ -17,7 +17,7 @@ phone (GPS) --Bluetooth SPP or USB serial--> hiker ESP32 --LoRa--> base camp ESP
 - **ESP32 link** over Classic Bluetooth SPP (the paired board, advertised as `TrailHike` or `ESP32_Tracker`) or USB-C OTG serial (115200 8N1, CP210x, CH340, FTDI and CDC adapters). A link only counts as connected after a `PING` / `PONG` handshake. A heartbeat every 4 seconds drops the link after two missed replies, then retries with backoff up to 30 seconds.
 - **SOS.** Hold the SOS control for 2 seconds. The app sets the emergency flag and sends the latest position (not older than 30 seconds). With no real board it says **SOS NOT SENT**, so use your normal emergency procedure.
 - **Base messages.** Shows and alerts on `OFF TRAIL - TURN BACK`, `STORM - TURN BACK` and `SOS RECEIVED` when the board passes them on.
-- **Link lost.** After three reply slots in a row go unanswered, the app marks `LINK LOST` and vibrates once.
+- **Link lost.** After three reply slots in a row go unanswered, the app marks `LINK LOST` and vibrates once. For the SF10 profile, each announced TX opens a 4-second reply window.
 - **Inactivity check.** After 30 minutes without movement (both timings are editable), the app asks `ARE YOU OK?`. With no answer in 15 seconds it sets the emergency flag. You must enter a movement threshold in meters; leaving it blank turns the check off.
 - **TEST / LIVE modes.** TEST is the default and tags every record TEST. A simulator panel in TEST mode exercises alerts, link loss, low battery and the inactivity prompt without hardware.
 - **Battery help.** Warns under 20% phone battery. When you press Start, it offers to open battery settings so Android is less likely to stop tracking. A **Keep CPU awake while tracking** switch holds a partial wake lock (up to 24 hours) so GPS and Bluetooth keep running with the screen off. It costs battery, so you can turn it off.
@@ -34,6 +34,14 @@ GPS,node,lat,lon,accuracy_m,satellites,battery_pct,quality,flags
 ```
 
 `flags` is five digits: link lost, low battery, emergency, turn-back received, test mode. A line is under 100 characters including the newline. Estimated positions and invalid values are never sent.
+
+Board uplink announcement, sent by the hiker board after each LoRa uplink:
+
+```
+TX,sequence
+```
+
+The app starts a 4-second reply window for the SF10 radio profile. A matching sequence in a base reply closes that window. Board debug lines beginning with `#` are ignored.
 
 Base reply, forwarded by the board:
 
@@ -68,7 +76,7 @@ The app writes `gps-samples.jsonl` to app-private storage. GPS rows carry a `fla
 
 ## Status and known limits
 
-- The app builds, passes its unit tests and has been installed on a real phone. A full end-to-end test (phone, hiker board, base board and dashboard together) has not been run yet, so firmware conformance with the line format above is not verified.
+- The app builds and passes JVM unit tests. Hardware status is **NOT VERIFIED**: no real ESP32 over Bluetooth or USB, LoRa reply timing, firmware conformance, or full phone-to-dashboard path has been tested. The SF10 4-second reply window and ignored `#` debug lines are implemented from the stated contract.
 - Any `SOS_ACK` clears a pending SOS without matching sequence numbers.
 - GPS lines are written on the main thread from the location callback, so a slow Bluetooth write can briefly block the UI.
 - Manufacturer battery behaviour and background GPS need testing on each target phone.

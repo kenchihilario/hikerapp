@@ -33,7 +33,8 @@ public final class BluetoothEsp32Transport extends AbstractLineEsp32Transport {
             if (!BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(intent.getAction())) return;
             BluetoothDevice disconnected = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             if (disconnected != null && device.getAddress().equals(disconnected.getAddress())) {
-                reportPhysicalDisconnect("ESP32 Bluetooth link disconnected");
+                Log.w(TAG, "ACL disconnect broadcast for " + getDeviceName());
+                reportPhysicalDisconnect("ESP32 Bluetooth ACL link disconnected");
             }
         }
     };
@@ -78,6 +79,7 @@ public final class BluetoothEsp32Transport extends AbstractLineEsp32Transport {
         }
         if (adapter == null || !adapter.isEnabled()) throw new IOException("Phone Bluetooth is off");
         adapter.cancelDiscovery();
+        Log.i(TAG, "Opening RFCOMM SPP socket to " + getDeviceName());
         BluetoothSocket newSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);
         synchronized (socketLock) { socket = newSocket; }
         newSocket.connect();

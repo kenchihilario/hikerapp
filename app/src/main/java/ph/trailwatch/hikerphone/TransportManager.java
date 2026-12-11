@@ -31,6 +31,7 @@ public final class TransportManager {
 
     public static final String PREF_TRANSPORT_TYPE = "esp32_transport_type";
     public static final String PREF_LAST_BLUETOOTH_ADDRESS = "esp32_last_bluetooth_address";
+    public static final String PREF_CHECKPOINT_IN_USE = "checkpoint_in_use";
     private static final String PREFS = "hiker";
     private static volatile TransportManager instance;
 
@@ -92,6 +93,18 @@ public final class TransportManager {
 
     /** Returns the active transport, or null while disconnected. */
     public Esp32Transport getActiveTransport() { return activeTransport; }
+
+    public boolean isCheckpointInUse() {
+        return preferences.getBoolean(PREF_CHECKPOINT_IN_USE, false);
+    }
+
+    public void setCheckpointInUse(boolean enabled) {
+        preferences.edit().putBoolean(PREF_CHECKPOINT_IN_USE, enabled).apply();
+        Esp32Transport current = activeTransport;
+        if (current instanceof AbstractLineEsp32Transport) {
+            ((AbstractLineEsp32Transport) current).setCheckpointInUse(enabled);
+        }
+    }
 
     /** Returns true only when the active transport has passed the handshake. */
     public boolean isConnected() {
@@ -248,6 +261,9 @@ public final class TransportManager {
         selectedType = type;
         preferences.edit().putString(PREF_TRANSPORT_TYPE, type.name()).apply();
         if (transport == null) return;
+        if (transport instanceof AbstractLineEsp32Transport) {
+            ((AbstractLineEsp32Transport) transport).setCheckpointInUse(isCheckpointInUse());
+        }
         activeTransport = transport;
         idleState = ConnectionState.CONNECTING;
         idleMessage = "Connecting";

@@ -83,6 +83,30 @@ public final class Esp32LineProtocol {
         return new HikerDownlink(fields[1], null, (long) sequence, type);
     }
 
+    /** Returns true for a board debug line beginning with # after trimming. */
+    public static boolean isBoardDebugLine(String line) {
+        return line != null && line.trim().startsWith("#");
+    }
+
+    /** Parses a board TX line and returns its 16-bit sequence, or null when malformed. */
+    public static Integer parseTxSequence(String line) {
+        if (line == null || !line.startsWith("TX,")) return null;
+        int comma = line.indexOf(',', 3);
+        if (comma >= 0 || line.length() <= 3) return null;
+        for (int i = 0; i < line.length(); i++) {
+            char ch = line.charAt(i);
+            if (ch < 0x20 || ch > 0x7e) return null;
+        }
+        String digits = line.substring(3);
+        if (!containsOnlyAsciiDigits(digits)) return null;
+        try {
+            int sequence = Integer.parseInt(digits);
+            return sequence <= 65_535 ? sequence : null;
+        } catch (NumberFormatException invalidSequence) {
+            return null;
+        }
+    }
+
     private static boolean isValidNodeId(String nodeId) {
         if (nodeId == null || nodeId.isEmpty() || nodeId.length() > 16) return false;
         for (int i = 0; i < nodeId.length(); i++) {
